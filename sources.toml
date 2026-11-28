@@ -20,3 +20,12 @@ path = "skills"
 license = "LICENSE"
 spdx = "MIT"
 skills = ["codeql"]
+
+[[source]]
+name = "shipkit"
+repo = "ray-manaloto/shipkit"
+branch = "main"
+path = "skills"
+license = "LICENSE"
+spdx = "MIT"
+skills = ["shipkit"]
