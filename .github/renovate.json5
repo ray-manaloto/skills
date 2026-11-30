@@ -1,0 +1,8 @@
+{
+	// ref: https://docs.renovatebot.com/configuration-options/
+	$schema: "https://docs.renovatebot.com/renovate-schema.json",
+	extends: ["github>ray-manaloto/renovate-config#v1.2.0"],
+	// This repo mirrors upstream skills (scripts/skills.py) and pins only GitHub
+	// Actions; there is no mise.toml, so no other manager has anything to update.
+	enabledManagers: ["github-actions"],
+}
