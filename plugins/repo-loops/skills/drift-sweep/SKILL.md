@@ -6,14 +6,16 @@ description: >
   mise-action, hk, renovate-config preset and hk-config pins that differ between
   repos or trail the newest upstream tag, checks whether Renovate already has a
   pull request or a deliberate hold for each, and drafts a small patch per repo
-  without pushing it. Use this whenever someone asks whether their repos are in
-  sync, which pins are behind, for a Thursday drift check, a version audit, or
-  "why is cpp-core still on the old hk", even if they don't say drift.
+  without pushing it. Run several times a day in alert mode, it speaks only when
+  a release has just appeared or Renovate has failed to land one within a day.
+  Use this whenever someone asks whether their repos are in sync, which pins are
+  behind, for a drift check, a version audit, or "why is cpp-core still on the
+  old hk", even if they don't say drift.
 license: MIT
 metadata:
   author: ray-manaloto
-  version: "0.1.0"
-  schedule: "Thursdays 07:00 America/Chicago"
+  version: "0.2.0"
+  schedule: "Every 3 hours, 7 AM to 10 PM America/Chicago (alert mode)"
 compatibility: >
   Needs git, Python 3.11+ (run the helper with `uv run`) and read access to
   github.com. gh (REST only) is used to look for open Renovate pull requests.
@@ -51,6 +53,15 @@ forgotten, and hands over ready patches.
    tests, Markdown and lockfiles (they quote pins rather than set them), and
    compares each kind of pin across repos and with the newest upstream tag via
    `git ls-remote`, which needs no token.
+
+   **Alert mode** (a schedule started you): add `--window HOURS --stuck-hours 24`,
+   with the window set to the run interval plus 15 minutes. The helper then dates
+   each upstream tag and marks a pin `new` when its release landed inside the
+   window, or `stuck` when it has been out between 24 hours and 24 hours plus
+   the window and some repo still trails it. Each release alerts at most twice:
+   once when it ships, once if Renovate hasn't landed it a day later. Only
+   alerted pins go through the next steps; the rest are expected to land on
+   their own.
 3. **Explain each finding** before proposing anything:
    - **Renovate already on it:** look for an open pull request in that repo
      whose title names the tool (`gh api 'search/issues?q=repo:ray-manaloto/REPO+is:pr+is:open+TOOL'`).
@@ -62,9 +73,10 @@ forgotten, and hands over ready patches.
    - **Untagged commit refs** (hk-config pinned by SHA): the helper can't tell
      ahead from behind. Compare with `git log --oneline TAG..SHA` in an
      hk-config clone and say which it is.
-   - **Upstream released only days ago:** mise and hk set a minimum release
-     age; if the newest tag is younger than the repo's `minimum_release_age`
-     (often 3 days), it is expected drift.
+   - **Upstream released only hours ago:** the renovate-config preset waits
+     one hour (none for jdx and ray-manaloto packages), and Renovate's hosted
+     app runs about every four hours, so a `new` pin is expected drift unless
+     the repo holds or gates it. Say when Renovate should pick it up.
 4. **Draft patches** for the rest: one minimal edit per repo, touching only the
    pin lines the helper reported, plus any lockfile the repo regenerates with
    its own task (name the task; don't run network installs to produce it).
@@ -72,7 +84,13 @@ forgotten, and hands over ready patches.
 
 ## Report
 
-First line: how many pins drift and how many need a change from the owner.
+**Alert mode.** If no pin is `new` or `stuck`, the whole report is one line,
+`No pin drift needs you.`, and a scheduled run should stop there. A `new` pin
+that Renovate will land on its own needs no line either. Report only a pin that
+is `stuck`, or `new` but held or approval-gated so it waits on the owner, one
+line each with the repos it trails in and why, then the patches as below.
+
+**Full sweep.** First line: how many pins drift and how many need a change from the owner.
 Then a table with one row per tool: fleet values, upstream latest, and status
 per repo (current, behind with a patch, Renovate PR #N, held because ...).
 Then the patches, one fenced diff per repo, smallest first. End with one

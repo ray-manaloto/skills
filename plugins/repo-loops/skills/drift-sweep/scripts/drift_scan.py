@@ -10,7 +10,7 @@ in the fleet and, with --latest, behind the newest upstream tag (read with
 `git ls-remote`, which needs no token for public repositories).
 
 Usage:
-    uv run drift_scan.py DIR [DIR ...] [--latest] [--json]
+    uv run drift_scan.py DIR [DIR ...] [--latest [--window HOURS]] [--json]
     python3 -I drift_scan.py --root ~/dev/github/ray-manaloto [--latest]
 """
 
@@ -21,7 +21,9 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 SKIP_DIRS = {
@@ -201,12 +203,38 @@ def upstream_tags(repo: str) -> dict[str, str]:
     return tags
 
 
+def tag_date(repo: str, tag: str) -> str | None:
+    """Date a tag with a depth-1 fetch of just that tag (no API, no token)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        for args in (
+            ["init", "-q", "--bare", tmp],
+            ["-C", tmp, "fetch", "-q", "--depth", "1", "--no-tags",
+             f"https://github.com/{repo}", f"refs/tags/{tag}:refs/tags/{tag}"],
+        ):  # fmt: skip
+            if subprocess.run(
+                ["git", *args], capture_output=True, check=False, timeout=60
+            ).returncode:
+                return None
+        out = subprocess.run(
+            ["git", "-C", tmp, "for-each-ref",
+             "--format=%(taggerdate:iso-strict)|%(committerdate:iso-strict)|%(*committerdate:iso-strict)",
+             f"refs/tags/{tag}"],
+            capture_output=True, text=True, check=False, timeout=30,
+        ).stdout.strip()  # fmt: skip
+    return next((d for d in out.split("|") if d), None)
+
+
 def latest_release(tags: dict[str, str]) -> str | None:
     releases = [t for t in tags if re.fullmatch(rf"v?{VERSION}", t)]
     return max(releases, key=vkey) if releases else None
 
 
-def analyse(pins: list[Pin], latest: dict[str, dict]) -> list[dict]:
+def analyse(
+    pins: list[Pin],
+    latest: dict[str, dict],
+    window: float | None = None,
+    stuck_hours: float = 24,
+) -> list[dict]:
     report = []
     for kind in KINDS:
         found = [p for p in pins if p.kind == kind.name]
@@ -233,6 +261,9 @@ def analyse(pins: list[Pin], latest: dict[str, dict]) -> list[dict]:
         entry["fleet_newest"] = newest_fleet
         if up and up.get("latest"):
             entry["upstream_latest"] = up["latest"].removeprefix(kind.tag_prefix)
+            if up.get("tagged_at"):
+                entry["upstream_tagged_at"] = up["tagged_at"]
+                entry["upstream_age_hours"] = up["age_hours"]
         target = entry.get("upstream_latest") or newest_fleet
         behind = []
         if kind.name == "hk_config_ref":
@@ -264,19 +295,30 @@ def analyse(pins: list[Pin], latest: dict[str, dict]) -> list[dict]:
             r for r, v in per_repo.items() if len(v) > 1
         )
         entry["behind"] = behind
+        # With --window, say whether this run should raise the pin: the upstream
+        # release is new since the last run, or it just crossed the age at which
+        # Renovate should have landed it. Each moment falls in exactly one
+        # run's window, so a scheduled job needs no state to avoid repeats.
+        age = entry.get("upstream_age_hours")
+        if window is not None and behind and age is not None:
+            if age < window:
+                entry["alert"] = "new"
+            elif stuck_hours <= age < stuck_hours + window:
+                entry["alert"] = "stuck"
         report.append(entry)
     return report
 
 
 def markdown(report: list[dict], repos: list[str]) -> str:
     out = [f"Scanned: {', '.join(repos)}", ""]
-    out.append("| Pin | Fleet values | Upstream latest | Behind |")
-    out.append("| --- | --- | --- | --- |")
+    out.append("| Pin | Fleet values | Upstream latest | Behind | Alert |")
+    out.append("| --- | --- | --- | --- | --- |")
     for e in report:
         behind = sorted({f"{b['repo']} ({b['value']})" for b in e["behind"]})
+        age = f" ({e['upstream_age_hours']}h old)" if "upstream_age_hours" in e else ""
         out.append(
-            f"| {e['label']} | {', '.join(e['values'])} | {e.get('upstream_latest', '-')} | "
-            f"{'; '.join(behind) or 'none'} |"
+            f"| {e['label']} | {', '.join(e['values'])} | {e.get('upstream_latest', '-')}{age} | "
+            f"{'; '.join(behind) or 'none'} | {e.get('alert', '-')} |"
         )
     out.append("")
     for e in report:
@@ -313,6 +355,17 @@ def main(argv: list[str] | None = None) -> int:
         help="compare with upstream tags via git ls-remote",
     )
     parser.add_argument(
+        "--window",
+        type=float,
+        help="hours since the previous scheduled run; marks pins to raise this run (needs --latest)",
+    )
+    parser.add_argument(
+        "--stuck-hours",
+        type=float,
+        default=24,
+        help="age after which an unlanded upstream release counts as stuck (default 24)",
+    )
+    parser.add_argument(
         "--json", action="store_true", help="print JSON instead of Markdown"
     )
     args = parser.parse_args(argv)
@@ -333,11 +386,20 @@ def main(argv: list[str] | None = None) -> int:
         for upstream in sorted({k.upstream for k in KINDS if k.upstream}):
             try:
                 tags = upstream_tags(upstream)
-                latest[upstream] = {"latest": latest_release(tags), "tags": tags}
+                newest = latest_release(tags)
+                latest[upstream] = {"latest": newest, "tags": tags}
+                when = tag_date(upstream, newest) if newest else None
+                if when:
+                    age = (
+                        datetime.now(UTC) - datetime.fromisoformat(when)
+                    ).total_seconds() / 3600
+                    latest[upstream] |= {"tagged_at": when, "age_hours": round(age, 1)}
             except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
                 errors.append(str(exc))
 
-    report = analyse(pins, latest)
+    if args.window is not None and not args.latest:
+        parser.error("--window needs --latest")
+    report = analyse(pins, latest, args.window, args.stuck_hours)
     repos = sorted({repo_name(d) for d in dirs})
     if args.json:
         print(

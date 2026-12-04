@@ -1,30 +1,36 @@
 ---
 name: upstream-radar
 description: >
-  Weekly upstream release radar for the ray-manaloto repos. Reads new releases of
-  mise, hk, pitchfork, fnox, aube and the other tools in dotfiles-v2's release
-  review list, plus risu729's hk-config and renovate-config, and maps each change
-  to the files it touches in dotfiles-v2, hk-config, renovate-config, skills,
-  cpp-core and knowledge-base-v2. Returns at most three suggested tasks, or says
-  nothing changed. Use this whenever someone asks what's new upstream, whether a
-  jdx or mise release affects their configs, for a Monday release check, a
-  release radar or a "what should I adopt" sweep, even if they don't say radar.
+  Upstream release radar for the ray-manaloto repos. Watches new releases of
+  mise, hk, pitchfork, fnox, shipkit, Claude Code, Codex, opencode and the rest
+  of dotfiles-v2's release review list, plus mise-action, usage and risu729's
+  hk-config and renovate-config, and maps each change to the files it touches in
+  dotfiles-v2, hk-config, renovate-config, skills, cpp-core and
+  knowledge-base-v2. In watch mode (a routine several times a day) it reports
+  only releases from the last few hours that touch something; in review mode it
+  sweeps everything unreviewed and returns at most three tasks. Use this whenever
+  someone asks what's new upstream, whether a jdx, mise or Claude Code release
+  affects their configs, for a release check, a release radar or a "what should
+  I adopt" sweep, even if they don't say radar.
 license: MIT
 metadata:
   author: ray-manaloto
-  version: "0.1.0"
-  schedule: "Mondays 07:00 America/Chicago"
+  version: "0.2.0"
+  schedule: "Every 3 hours, 7 AM to 10 PM America/Chicago (watch mode)"
 compatibility: >
-  Needs git and network access to github.com. Uses gh (REST only) when it is
-  signed in, and dotfiles-v2's `mise run deps:release-delta` when that checkout
-  and its .venv are present.
+  Needs git, Python 3.11+ (run the helper with `uv run`) and git access to
+  github.com; no GitHub token is needed. Uses dotfiles-v2's
+  `mise run deps:release-delta` in review mode when that checkout and its .venv
+  are present.
 ---
 
 # Upstream radar
 
-One read-only pass over upstream releases since the last review, ending in a
-short report. The point is to catch the one release a week that actually
-changes something in these repos, and stay quiet the rest of the time.
+A read-only pass over upstream releases, ending in a short report. The point is
+to catch a release that changes something in these repos within hours of it
+shipping, and to stay quiet the rest of the time. Renovate already bumps
+versions; this skill is for what Renovate can't see: a new setting to adopt, a
+deprecation of something in use, a breaking default, a security fix.
 
 ## Ground rules
 
@@ -38,51 +44,70 @@ changes something in these repos, and stay quiet the rest of the time.
   suggest nothing that would push to it until its self-hosted CI has a fork
   guard.
 
+## Pick the mode
+
+- **Watch** when a schedule started you, or the ask is "anything new?" Only
+  releases tagged inside the window count, so back-to-back runs never repeat
+  each other and no state file is needed. Set the window to the run interval
+  plus 15 minutes (3.25 hours for a 3-hourly routine).
+- **Review** when the owner asks for a full sweep or what to adopt. Everything
+  newer than `last_reviewed` counts.
+
 ## Steps
 
-1. **Baseline.** The review list lives in dotfiles-v2 at
+1. **List releases.** The review list lives in dotfiles-v2 at
    `unix/home/.config/mise/assets/release-review-tools.json`: each tool's
-   upstream repo, `last_reviewed` version, pin location, keywords and the paths
-   to grep. `docs/references/dotfiles-catalog.toml` holds the wider watch list
-   (risu729 repos and other references) with their own `last_reviewed` dates.
-   Releases newer than those are this week's input. If neither file can be read,
-   fall back to the last 7 days.
-2. **Collect releases.** Prefer the repo's own tool, because it already maps
-   notes to files with the owner's keywords:
+   upstream repo, `last_reviewed` version, keywords and the paths to grep. Run
+   the bundled watcher over it, adding the repos that list leaves out:
 
    ```
-   mise run deps:release-delta -- --json
+   uv run scripts/release_watch.py \
+     --tools DOTFILES/unix/home/.config/mise/assets/release-review-tools.json \
+     --repo jdx/mise-action --repo jdx/usage \
+     --repo risu729/hk-config --repo risu729/renovate-config \
+     --window 3.25 --json
    ```
 
-   If it can't run (no checkout, no `.venv`, no `gh` sign-in), read the same
-   list yourself: for each tool, `gh api repos/OWNER/REPO/releases?per_page=20`,
-   or `git ls-remote --tags https://github.com/OWNER/REPO` when `gh` is not
-   signed in, and keep releases newer than `last_reviewed`. For the risu729
-   repos, read commits since the catalog date with
-   `gh api 'repos/risu729/REPO/commits?since=DATE'`.
-3. **Map to files.** For each release line that names a keyword, setting, task
-   or builtin, grep the listed `grep_paths` (and the same names in the sibling
+   It reads tags with `git ls-remote`, dates the newest few with a depth-1
+   fetch, and needs no token, so it works where the GitHub API is blocked. Each
+   entry has `latest`, `unreviewed`, `recent` (with `age_hours`) and
+   `new_in_window`. In review mode, `mise run deps:release-delta -- --json` from
+   dotfiles-v2 gives the same list with notes already matched to files; use it
+   when it runs and fall back to the watcher when it doesn't.
+2. **Read the notes** for each release in scope (watch: `new_in_window`;
+   review: `unreviewed`). Try `gh api repos/OWNER/REPO/releases/tags/TAG`; if
+   that is refused, clone the tag shallowly into a scratch directory
+   (`git clone --depth 1 --branch TAG https://github.com/OWNER/REPO`) and read
+   the release's section of `CHANGELOG.md`. Skip the read for a release whose
+   repo has no keywords and isn't pinned anywhere.
+3. **Map to files.** For each note line that names a keyword, setting, task or
+   builtin, grep the tool's `grep_paths` (and the same names in the sibling
    repos) and keep only lines that touch something these repos use or pin.
    A breaking change, a deprecation of something in use, a security fix, or a
    new feature that replaces local code (for example mise's `[skills]` table
    replacing a bootstrap task) is worth a task. Version bumps with nothing
-   matched are not: Renovate already handles those.
+   matched are not: Renovate handles those.
 4. **Pick at most three.** Rank by what breaks or saves the most, and drop
    anything already open as a pull request or issue in the target repo (search
    with `gh api 'search/issues?q=repo:OWNER/REPO+is:open+TERM'`).
 
 ## Report
 
-Lead with one line: how many tools had new releases and how many need anything.
-Then, for each suggested task, one line in this shape:
+**Watch mode.** If no release in the window touches anything, the whole report
+is one line, `Nothing new upstream that touches the repos.`, and a scheduled run
+should stop there. Otherwise lead with one line naming the release, then one
+line per task in the shape below. Don't list releases that matched nothing.
+
+**Review mode.** Lead with one line: how many tools had new releases and how
+many need anything. Then one line per suggested task:
 
 ```
 1. **hk 2.16.0, `check_first` default:** hk.pkl:40 sets it explicitly; the new default makes the line redundant. Drop it in dotfiles-v2 and hk-config.
 ```
 
-End with the versions to record as reviewed (tool and version), so the owner can
-run `--mark-reviewed --tool ID --through VERSION` once they've read them. If
-nothing needs action, the whole report is one line saying so and which tools
-moved. A scheduled run with nothing to report should say exactly that and stop.
+End a review with the versions to record as reviewed (tool and version), so the
+owner can run `--mark-reviewed --tool ID --through VERSION` once they've read
+them.
 
-See `references/sources.md` for the tool list and where each pin lives.
+See `references/sources.md` for the tool list and where each pin lives, and
+the plugin README's Cadence section for how often each loop runs.
