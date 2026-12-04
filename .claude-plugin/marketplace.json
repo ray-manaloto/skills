@@ -14,6 +14,11 @@
       "name": "fleet-agents",
       "source": "./plugins/fleet-agents",
       "description": "Two subagents for a Claude lead: a Haiku scout that maps code and a Sonnet implementer that makes one specified change. Agents only: no hooks, MCP servers or credentials."
+    },
+    {
+      "name": "repo-loops",
+      "source": "./plugins/repo-loops",
+      "description": "Three scheduled maintenance loops for the ray-manaloto repos: upstream release radar, cross-repo version drift sweep and measured speedup scout. Skills and stdlib Python helpers only: no hooks, MCP servers or credentials."
     }
   ]
 }

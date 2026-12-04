@@ -1,0 +1,9 @@
+{
+  "name": "repo-loops",
+  "description": "Three scheduled maintenance loops for the ray-manaloto repos: an upstream release radar, a cross-repo version drift sweep and a measured speedup scout. Skills and stdlib Python helpers only: no hooks, MCP servers or credentials, and nothing merges, approves or signs in on its own.",
+  "author": {
+    "name": "ray-manaloto"
+  },
+  "homepage": "https://github.com/ray-manaloto/skills",
+  "repository": "https://github.com/ray-manaloto/skills"
+}

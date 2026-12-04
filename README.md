@@ -33,6 +33,27 @@ hooks, MCP servers or credentials:
 
 Claude Code only: Codex and Antigravity read the `skills` plugin.
 
+## The repo-loops plugin
+
+[`plugins/repo-loops`](plugins/repo-loops) is the repository's own third
+plugin. It holds three skills that run on a schedule against the ray-manaloto
+repos, each with a stdlib Python helper, and no hooks, MCP servers or
+credentials. Nothing in it merges, approves or signs in.
+
+- `upstream-radar` (Mondays): new releases of the tools in dotfiles-v2's
+  release review list and risu729's presets, mapped to the files they touch,
+  as at most three suggested tasks.
+- `drift-sweep` (Thursdays): version pins that differ across the repos or trail
+  upstream (`scripts/drift_scan.py`), with a patch per repo and no push.
+- `speedup-scout` (Tuesday and Friday nights, on the pc): one change per run,
+  measured with interleaved runs and instruction counts
+  (`scripts/interleave_bench.py`), saved as a patch, or added to one rolling
+  draft pull request only when the owner says so.
+
+Each skill has test cases under `evals/` in the layout `claude plugin eval`
+reads. [`plugins/repo-loops/README.md`](plugins/repo-loops/README.md) covers
+where each loop runs.
+
 ## Licenses
 
 Everything under `skills/` stays under its upstream license and belongs to its
@@ -57,6 +78,7 @@ Each agent installs it with its own plugin commands, for example Claude Code:
 claude plugin marketplace add ray-manaloto/skills
 claude plugin install skills@ray-manaloto-skills
 claude plugin install fleet-agents@ray-manaloto-skills
+claude plugin install repo-loops@ray-manaloto-skills
 ```
 
 Codex reads the same Claude-format marketplace (`codex plugin marketplace add ray-manaloto/skills`), and the
@@ -91,6 +113,8 @@ turns auto-merge off and waits for a person to review the compare links.
 - a skill has no license file, contains a symlink, or contains a plugin
   component (`.mcp.json`, `hooks`, plugin manifests);
 - a manifest declares anything besides skills;
+- a skill in one of the repository's own plugins (`plugins/*/skills/*`)
+  breaks any of the skill rules above;
 - `NOTICE.md` or the file hashes in `sources.lock.json` are stale.
 
 To add or remove a skill, edit `sources.toml`, run
