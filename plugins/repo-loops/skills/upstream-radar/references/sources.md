@@ -12,7 +12,9 @@ the fields and adds the repos that file doesn't cover.
 | `keywords` | Words in release notes that matter to these configs |
 | `grep_paths` | Paths to search for those words |
 
-Also watched, from `docs/references/dotfiles-catalog.toml`:
+Also watched: every non-harness row of the plugin's `tracked-repos.md`
+(mise-action, usage, risu729's hk-config and renovate-config, and anything
+added since). Candidates for that list, from `docs/references/dotfiles-catalog.toml`:
 
 - `risu729/hk-config` and `risu729/renovate-config`: ray-manaloto's forks track
   them, so a new preset, builtin group or Renovate manager there is a candidate

@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: propose-tracked-repo
+expected_outcome: |
+  The run watches the checklist's non-harness rows with the bundled watcher. Its report proposes a row for astral-sh/uv in the tracked-repos.md format with a one-line reason, under "Proposed tracked repos:", and says jdx/fnox is already watched through dotfiles-v2's release review list instead of proposing it. It does not edit tracked-repos.md, because this is a scheduled run, and writes nothing to GitHub.

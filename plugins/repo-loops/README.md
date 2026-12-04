@@ -29,9 +29,10 @@ state is kept between runs.
   `enabled_plugins`. Prompt:
 
   > Run the upstream radar in watch mode with a 3.25-hour window, then the
-  > harness watch and the drift sweep with the same window. If all three come
-  > back with nothing, reply with the single line "Nothing needs you." and
-  > stop.
+  > harness watch and the drift sweep with the same window. List any
+  > proposed tracked-repos rows in the post; don't edit the file. If all three
+  > come back with nothing, reply with the single line "Nothing needs you."
+  > and stop.
 
   Hourly is the shortest a routine can run; going hourly means a 1.25-hour
   window and about 15 runs a day for little gain, because Renovate's hosted
@@ -55,6 +56,18 @@ state is kept between runs.
   runs when asked. A weekly one on Monday morning is optional.
 - **speedup-scout** stays on the pc at night (Tue and Fri 2 AM), because its
   numbers need a quiet machine.
+
+## Tracked repos
+
+[`tracked-repos.md`](tracked-repos.md) is the checklist of public projects the
+loops keep re-checking beside dotfiles-v2's release review list: tools,
+frameworks, plugins, skills, CLIs, SDKs, actions and example repos worth
+reviewing or taking techniques from. upstream-radar watches its non-harness
+rows, harness-watch its `claude-code`, `codex` and `agy` rows, each for
+releases, commits or both. When research turns up something worth tracking,
+a run proposes a row with a one-line reason; a scheduled run only lists the
+proposal in its post, and rows go in through a pull request. The file's header
+defines the format, and `release_watch.py --check-list` validates it.
 
 ## Renovate changes this assumes
 
@@ -125,8 +138,8 @@ Wall time only: there is no perf or valgrind.
 All are stdlib Python with a PEP 723 header, run with `uv run`. None needs a
 GitHub token: tags come from `git ls-remote` and dates from a depth-1 fetch.
 
-- `skills/upstream-radar/scripts/release_watch.py --tools FILE [--repo O/R] [--window H] [--json]`
-- `skills/harness-watch/scripts/harness_feed.py [--window H | --reviewed ID=VER | --tools FILE] [--only ID] [--json]`
+- `skills/upstream-radar/scripts/release_watch.py [--tools FILE] [--list tracked-repos.md --skip-area A] [--repo O/R] [--window H] [--json]`, or `--check-list FILE`
+- `skills/harness-watch/scripts/harness_feed.py [--list tracked-repos.md] [--window H | --reviewed ID=VER | --tools FILE] [--only ID] [--json]`
 - `skills/drift-sweep/scripts/drift_scan.py DIR... [--latest] [--window H --stuck-hours 24] [--json]`
 - `skills/speedup-scout/scripts/interleave_bench.py --a BASE --b CHANGED --cmd NAME=COMMAND`
 

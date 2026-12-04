@@ -90,7 +90,7 @@ each layer's events and the matching files in dotfiles-v2.
 1. **Feed.** Run the bundled helper from this skill's folder:
 
    ```
-   uv run scripts/harness_feed.py --window 3.25 --json
+   uv run scripts/harness_feed.py --list ../../tracked-repos.md --window 3.25 --json
    # review mode:
    uv run scripts/harness_feed.py \
      --tools DOTFILES/unix/home/.config/mise/assets/release-review-tools.json \
@@ -101,8 +101,10 @@ each layer's events and the matching files in dotfiles-v2.
    blocked. Under `harnesses`, per harness it returns `latest`, `in_scope` (versions to read),
    `notes` (the `CHANGELOG.md` section for Claude Code and agy; commit
    subjects between tags for Codex, whose changelog lives on GitHub releases)
-   and, in watch mode, `example_commits` from the official example and cookbook
-   repos. If `notes` is missing, try `gh api repos/OWNER/REPO/releases/tags/TAG`.
+   and, in watch mode, `example_commits` and `example_releases` from the
+   plugin's checklist, `tracked-repos.md`: every row whose area is that
+   harness (official example, cookbook, SDK and action repos, and anything
+   added since). If `notes` is missing, try `gh api repos/OWNER/REPO/releases/tags/TAG`.
 2. **Issues, pull requests, discussions.** For each note line you might act on,
    search the harness's repo for the setting or feature name:
    `gh api -X GET search/issues -f q='repo:anthropics/claude-code is:issue FEATURE'`
@@ -129,6 +131,22 @@ each layer's events and the matching files in dotfiles-v2.
    setting, then a security fix, then a move up the enforcement ladder, then a
    speed or cost win. Drop anything already open as a pull request or issue in
    the target repo.
+7. **Propose tracked repos.** When this run's research turns up a public
+   tool, framework, plugin, skill, CLI, SDK, action or example repo worth
+   re-checking as it updates (a plugin, hook or mod collection an issue
+   points to, a community skill pack, a related CLI), and it isn't already a row in
+   the plugin's `tracked-repos.md` (or in `release-review-tools.json`), write a
+   proposed row in the checklist's format with a one-line reason, for example:
+
+   ```
+   | owner/name | general | cli | releases | What to look for there, in one line | YYYY-MM-DD |
+   ```
+
+   Only public GitHub repos you have confirmed exist (`git ls-remote`), never a
+   private repo, host, local path or quote from a session. A scheduled run
+   lists proposals in its report and never edits the file; outside a schedule,
+   add the rows only when the owner asks, in a pull request, and run
+   `release_watch.py --check-list` on the file first.
 
 ## Report
 
@@ -140,6 +158,9 @@ per task:
 ```
 1. **Claude Code 2.1.337, `built_in` in MCP server details:** assets/hooks/repeat-mcp-error-guard.py could leave Desktop's own servers alone. Layer: shell hook today; a mod's `tool.call` would enforce it in process.
 ```
+**Proposed tracked repos.** After the tasks (or alone, in place of the quiet
+line, when they're the only thing found), add `Proposed tracked repos:` and the
+proposed rows, at most three.
 
 **Review mode.** Lead with one line: which harnesses had releases and how many
 need anything. Then the same task lines, and end with the versions to record as

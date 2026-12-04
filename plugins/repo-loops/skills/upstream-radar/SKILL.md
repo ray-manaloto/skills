@@ -62,21 +62,26 @@ deprecation of something in use, a breaking default, a security fix.
 
 1. **List releases.** The review list lives in dotfiles-v2 at
    `unix/home/.config/mise/assets/release-review-tools.json`: each tool's
-   upstream repo, `last_reviewed` version, keywords and the paths to grep. Run
-   the bundled watcher over it, adding the repos that list leaves out:
+   upstream repo, `last_reviewed` version, keywords and the paths to grep. The
+   other repos to watch are the non-harness rows of the plugin's checklist,
+   `tracked-repos.md` (two folders up from this skill). Run the bundled
+   watcher over both:
 
    ```
    uv run scripts/release_watch.py \
      --tools DOTFILES/unix/home/.config/mise/assets/release-review-tools.json \
-     --repo jdx/mise-action --repo jdx/usage \
-     --repo risu729/hk-config --repo risu729/renovate-config \
-     --skip claude-code --skip codex --window 3.25 --json
+     --list ../../tracked-repos.md \
+     --skip claude-code --skip codex \
+     --skip-area claude-code --skip-area codex --skip-area agy \
+     --window 3.25 --json
    ```
 
    It reads tags with `git ls-remote`, dates the newest few with a depth-1
    fetch, and needs no token, so it works where the GitHub API is blocked. Each
    entry has `latest`, `unreviewed`, `recent` (with `age_hours`) and
-   `new_in_window`. In review mode, `mise run deps:release-delta -- --json` from
+   `new_in_window`; checklist rows watched for `commits` also carry `commits`,
+   the default-branch commits made inside the window (a new preset in
+   risu729's configs shows up here before any release). In review mode, `mise run deps:release-delta -- --json` from
    dotfiles-v2 gives the same list with notes already matched to files; use it
    when it runs and fall back to the watcher when it doesn't.
 2. **Read the notes** for each release in scope (watch: `new_in_window`;
@@ -95,6 +100,22 @@ deprecation of something in use, a breaking default, a security fix.
 4. **Pick at most three.** Rank by what breaks or saves the most, and drop
    anything already open as a pull request or issue in the target repo (search
    with `gh api 'search/issues?q=repo:OWNER/REPO+is:open+TERM'`).
+5. **Propose tracked repos.** When this run's research turns up a public
+   tool, framework, plugin, skill, CLI, SDK, action or example repo worth
+   re-checking as it updates (for example a project a release note or commit
+   credits, or the source of a technique worth copying), and it isn't already a row in
+   the plugin's `tracked-repos.md` (or in `release-review-tools.json`), write a
+   proposed row in the checklist's format with a one-line reason, for example:
+
+   ```
+   | owner/name | general | cli | releases | What to look for there, in one line | YYYY-MM-DD |
+   ```
+
+   Only public GitHub repos you have confirmed exist (`git ls-remote`), never a
+   private repo, host, local path or quote from a session. A scheduled run
+   lists proposals in its report and never edits the file; outside a schedule,
+   add the rows only when the owner asks, in a pull request, and run
+   `release_watch.py --check-list` on the file first.
 
 ## Report
 
@@ -102,6 +123,9 @@ deprecation of something in use, a breaking default, a security fix.
 is one line, `Nothing new upstream that touches the repos.`, and a scheduled run
 should stop there. Otherwise lead with one line naming the release, then one
 line per task in the shape below. Don't list releases that matched nothing.
+**Proposed tracked repos.** After the tasks (or alone, in place of the quiet
+line, when they're the only thing found), add `Proposed tracked repos:` and the
+proposed rows, at most three.
 
 **Review mode.** Lead with one line: how many tools had new releases and how
 many need anything. Then one line per suggested task:

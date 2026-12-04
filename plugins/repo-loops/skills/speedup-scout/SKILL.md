@@ -81,3 +81,9 @@ Lead with the verdict in one line: the change and its measured effect, or
 line it prints, and either the patch (mode A) or the draft PR link (mode B).
 Write pull request descriptions with `references/pr-template.md`. Add one line
 for the log: date, idea, result, kept or dropped.
+
+If the idea came from a public project (a benchmark harness, a profiler, a
+library whose technique you copied), and it isn't already in the plugin's
+`tracked-repos.md`, end with `Proposed tracked repos:` and one row in that
+file's format with a one-line reason. Don't edit the file from a scheduled
+run.
