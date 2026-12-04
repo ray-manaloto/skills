@@ -36,15 +36,19 @@ Claude Code only: Codex and Antigravity read the `skills` plugin.
 ## The repo-loops plugin
 
 [`plugins/repo-loops`](plugins/repo-loops) is the repository's own third
-plugin. It holds three skills that run on a schedule against the ray-manaloto
+plugin. It holds four skills that run on a schedule against the ray-manaloto
 repos, each with a stdlib Python helper, and no hooks, MCP servers or
 credentials. Nothing in it merges, approves or signs in.
 
-- `upstream-radar` (Mondays): new releases of the tools in dotfiles-v2's
-  release review list and risu729's presets, mapped to the files they touch,
-  as at most three suggested tasks.
-- `drift-sweep` (Thursdays): version pins that differ across the repos or trail
-  upstream (`scripts/drift_scan.py`), with a patch per repo and no push.
+- `upstream-radar` (every 3 hours, 7 AM to 10 PM Chicago): new releases of
+  the tools in dotfiles-v2's release review list and risu729's presets,
+  mapped to the files they touch, as at most three suggested tasks.
+- `harness-watch` (same runs): Claude Code, Codex and agy releases, their
+  official example repos, issues and blog posts (`scripts/harness_feed.py`),
+  mapped to the harness config in dotfiles-v2, with Claude Code changes
+  proposed as a mod or hook before any CLAUDE.md text.
+- `drift-sweep` (same runs): version pins that differ across the repos or
+  trail upstream (`scripts/drift_scan.py`), with a patch per repo and no push.
 - `speedup-scout` (Tuesday and Friday nights, on the pc): one change per run,
   measured with interleaved runs and instruction counts
   (`scripts/interleave_bench.py`), saved as a patch, or added to one rolling

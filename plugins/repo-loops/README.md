@@ -1,6 +1,6 @@
 # repo-loops
 
-Three maintenance loops for ray-manaloto/{dotfiles-v2, hk-config,
+Four maintenance loops for ray-manaloto/{dotfiles-v2, hk-config,
 renovate-config, skills, cpp-core, knowledge-base-v2}, packaged as skills so
 the same instructions run from a cloud routine, a local `claude -p`, a GitHub
 Action or an interactive session.
@@ -9,6 +9,7 @@ Action or an interactive session.
 | --- | --- | --- | --- |
 | `upstream-radar` | Every 3 hours, 7 AM to 10 PM Chicago (watch) | Cloud routine | One line, or up to three tasks |
 | `drift-sweep` | Same routine, same runs (alert) | Cloud routine | One line, or the stuck pins with a patch per repo |
+| `harness-watch` | Same routine, same runs (watch) | Cloud routine | One line, or up to three Claude Code, Codex or agy tasks, each with its enforcement layer |
 | `speedup-scout` | Tue and Fri 2 AM Chicago | The pc (Linux) | A patch and numbers; one rolling draft PR only on the owner's yes |
 
 None of them merges, approves, marks a pull request ready, or signs in.
@@ -28,8 +29,9 @@ state is kept between runs.
   `enabled_plugins`. Prompt:
 
   > Run the upstream radar in watch mode with a 3.25-hour window, then the
-  > drift sweep in alert mode with the same window. If both come back with
-  > nothing, reply with the single line "Nothing needs you." and stop.
+  > harness watch and the drift sweep with the same window. If all three come
+  > back with nothing, reply with the single line "Nothing needs you." and
+  > stop.
 
   Hourly is the shortest a routine can run; going hourly means a 1.25-hour
   window and about 15 runs a day for little gain, because Renovate's hosted
@@ -37,9 +39,14 @@ state is kept between runs.
 - **What a run reports:** a release from the window that touches a setting,
   task or file these repos use; a pin that Renovate should have landed and
   hasn't a day after release (`stuck`); a bump that is held or needs the
-  owner's approval. Plain version bumps are Renovate's job and stay silent,
+  owner's approval; a Claude Code, Codex or agy release, example-repo commit
+  or official post from the window that changes how the repos should
+  configure that harness, with Claude Code proposals enforced in a mod or hook
+  before any prose. Plain version bumps are Renovate's job and stay silent,
   and so are CI failures, security mail and GitHub status, which the separate
-  hourly "dotfiles-v2 watch" routine covers.
+  hourly "dotfiles-v2 watch" routine covers. Installing the new harness
+  versions stays with dotfiles-v2's daily `bootstrap:upgrade`; the harness
+  watch only reviews them.
 - **Getting the skills into a run:** a routine whose tool can't set
   `enabled_plugins` reads the skill files from the attached skills checkout
   instead (`plugins/repo-loops/skills/*/SKILL.md`) and runs their scripts with
@@ -90,8 +97,8 @@ claude plugin install repo-loops@ray-manaloto-skills
 
 ## Running them
 
-**Cloud routine (radar, drift).** See Cadence above. Routines clone fresh
-each time and can push only to `claude/` branches; these two never push.
+**Cloud routine (radar, harness watch, drift).** See Cadence above. Routines clone fresh
+each time and can push only to `claude/` branches; these three never push.
 
 **pc, unattended (scout).** A pitchfork daemon with a cron schedule, or a
 systemd user timer, running in a fresh worktree:
@@ -119,6 +126,7 @@ All are stdlib Python with a PEP 723 header, run with `uv run`. None needs a
 GitHub token: tags come from `git ls-remote` and dates from a depth-1 fetch.
 
 - `skills/upstream-radar/scripts/release_watch.py --tools FILE [--repo O/R] [--window H] [--json]`
+- `skills/harness-watch/scripts/harness_feed.py [--window H | --reviewed ID=VER | --tools FILE] [--only ID] [--json]`
 - `skills/drift-sweep/scripts/drift_scan.py DIR... [--latest] [--window H --stuck-hours 24] [--json]`
 - `skills/speedup-scout/scripts/interleave_bench.py --a BASE --b CHANGED --cmd NAME=COMMAND`
 

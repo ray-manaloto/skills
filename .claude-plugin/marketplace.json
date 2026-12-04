@@ -18,7 +18,7 @@
     {
       "name": "repo-loops",
       "source": "./plugins/repo-loops",
-      "description": "Three scheduled maintenance loops for the ray-manaloto repos: upstream release radar, cross-repo version drift sweep and measured speedup scout. Skills and stdlib Python helpers only: no hooks, MCP servers or credentials."
+      "description": "Four scheduled maintenance loops for the ray-manaloto repos: upstream release radar, AI harness watch (Claude Code, Codex, agy), cross-repo version drift sweep and measured speedup scout. Skills and stdlib Python helpers only: no hooks, MCP servers or credentials."
     }
   ]
 }

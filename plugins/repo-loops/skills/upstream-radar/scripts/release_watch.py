@@ -170,12 +170,21 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--window", type=float, default=3.25, help="hours counted as new (default 3.25)"
     )
+    p.add_argument(
+        "--skip",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="tool id from --tools to leave out (harness-watch covers claude-code and codex)",
+    )
     p.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
 
     watched: dict[str, dict] = {}
     if args.tools:
         for tool in json.loads(args.tools.read_text(encoding="utf-8"))["tools"]:
+            if tool.get("id") in args.skip:
+                continue
             watched[tool["repo"]] = {
                 "id": tool.get("id"),
                 "last_reviewed": tool.get("last_reviewed"),
