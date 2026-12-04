@@ -37,7 +37,13 @@ state is kept between runs.
 - **What a run reports:** a release from the window that touches a setting,
   task or file these repos use; a pin that Renovate should have landed and
   hasn't a day after release (`stuck`); a bump that is held or needs the
-  owner's approval. Plain version bumps are Renovate's job and stay silent.
+  owner's approval. Plain version bumps are Renovate's job and stay silent,
+  and so are CI failures, security mail and GitHub status, which the separate
+  hourly "dotfiles-v2 watch" routine covers.
+- **Getting the skills into a run:** a routine whose tool can't set
+  `enabled_plugins` reads the skill files from the attached skills checkout
+  instead (`plugins/repo-loops/skills/*/SKILL.md`) and runs their scripts with
+  `uv run`; skills are plain files, so nothing needs installing.
 - **Review mode** of the radar, with the "versions to mark as reviewed" list,
   runs when asked. A weekly one on Monday morning is optional.
 - **speedup-scout** stays on the pc at night (Tue and Fri 2 AM), because its
@@ -48,11 +54,12 @@ state is kept between runs.
 These are proposals for renovate-config and dotfiles-v2; nothing here changes
 them.
 
-1. **Let dotfiles-v2 bump any time.** `.github/renovate.json5` sets
-   `schedule: ["* 0-5 * * *"]`, so a release at 9 AM waits until midnight.
-   Drop that line (or widen it to waking hours). `rebaseWhen: "conflicted"` and
-   `prHourlyLimit: 4` already keep CI churn down. Leave lockfile maintenance on
-   its own schedule.
+1. **Batch twice a day in dotfiles-v2** (ray-manaloto/dotfiles-v2#546). Its
+   overnight-only schedule (added Dec 3 to cut repeat CI runs) gains a noon to
+   4 PM window, so a release lands within about half a day while each window
+   still builds one `group:allNonMajor` PR and one CI run. Removing the
+   schedule outright would re-push the group branch on every Renovate run and
+   cancel its CI each time.
 2. **Decide on the policy repos.** The preset's "Policy repositories" rule puts
    every renovate-config, hk-config and actions update behind Dependency
    Dashboard approval and never automerges it; that is why hk-config, skills,

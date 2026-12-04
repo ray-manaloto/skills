@@ -74,10 +74,16 @@ forgotten, and hands over ready patches.
      ahead from behind. Compare with `git log --oneline TAG..SHA` in an
      hk-config clone and say which it is.
    - **Upstream released only hours ago:** the renovate-config preset waits
-     one hour (none for jdx and ray-manaloto packages), and Renovate's hosted
-     app runs about every four hours, so a `new` pin is expected drift unless
-     the repo holds or gates it. Say when Renovate should pick it up.
-4. **Draft patches** for the rest: one minimal edit per repo, touching only the
+     one hour (none for jdx and ray-manaloto packages), and each repo's
+     `schedule` decides when Renovate may build the branch (dotfiles-v2 batches
+     in two windows, midnight to 6 AM and noon to 4 PM Chicago), so a `new` pin
+     is expected drift unless the repo holds or gates it. Say which window
+     should pick it up.
+4. **Draft patches** for the rest. In dotfiles-v2, prefer naming its own batch
+   tool over a hand patch: `mise run deps:bulk -- --only NAME` prints a plan
+   (dry run by default; held packages need `--only`), and with `--apply` the
+   owner gets one worktree with locks regenerated and the repo's gates run.
+   Elsewhere, write one minimal edit per repo, touching only the
    pin lines the helper reported, plus any lockfile the repo regenerates with
    its own task (name the task; don't run network installs to produce it).
    Show each as a unified diff.
