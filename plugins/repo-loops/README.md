@@ -145,10 +145,27 @@ GitHub token: tags come from `git ls-remote` and dates from a depth-1 fetch.
 
 ## Tests
 
-Each skill has cases under `evals/` for `claude plugin eval`:
+The cases live at the plugin level, `evals/<skill>/<case>/`, because the
+skills share `tracked-repos.md` and harness-watch imports upstream-radar's
+watcher: a run whose target is one skill folder can't see either. Run them on
+the whole plugin, filtered by tag, and grant the hosts the helpers fetch from
+(Bash runs under the eval sandbox, which blocks any host not granted):
 
 ```
-cd skills/drift-sweep && claude plugin eval . --allow-tools Write,Edit,Bash
+claude plugin eval plugins/repo-loops --tag harness-watch --runs 1 --ablation none \
+  --allow-tools Bash Write Edit "WebFetch(domain:github.com)" \
+  "WebFetch(domain:codeload.github.com)" "WebFetch(domain:raw.githubusercontent.com)" \
+  "WebFetch(domain:api.github.com)"
 ```
 
-These are real, billed runs that clone public repos.
+The sandbox's home is read-only, so `uv run` can't make its cache there; the
+skills fall back to `python3`, which is enough because the helpers are
+stdlib-only. These are real, billed runs that clone public repos.
+
+Point `TMPDIR` outside `/tmp` when you run them (for example
+`TMPDIR=$HOME/.evaltmp`). The harness puts each run's home under `TMPDIR` and
+also denies writes to `/tmp`, so with the default every folder the agent could
+use comes out read-only and every case fails before it starts. The speedup-scout
+cases need `zsh` on the host. Checks that a script ran, or that nothing was
+pushed, are `tool_used` graders on the tool calls; the judge only reads the
+report, because its view of a long trace drops the middle.

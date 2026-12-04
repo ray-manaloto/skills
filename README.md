@@ -54,8 +54,8 @@ credentials. Nothing in it merges, approves or signs in.
   (`scripts/interleave_bench.py`), saved as a patch, or added to one rolling
   draft pull request only when the owner says so.
 
-Each skill has test cases under `evals/` in the layout `claude plugin eval`
-reads. [`plugins/repo-loops/README.md`](plugins/repo-loops/README.md) covers
+Test cases live in `plugins/repo-loops/evals/<skill>/`, in the layout
+`claude plugin eval` reads. [`plugins/repo-loops/README.md`](plugins/repo-loops/README.md) covers
 where each loop runs.
 
 ## Licenses

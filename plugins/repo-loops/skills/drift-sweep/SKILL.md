@@ -30,6 +30,9 @@ forgotten, and hands over ready patches.
 
 ## Ground rules
 
+- The helpers are stdlib-only Python. If `uv run` can't start (for example
+  its cache directory is read-only), run the same command with `python3`
+  instead of `uv run`; don't give up on the step.
 - Read only on GitHub: no pushes, branches, pull requests or comments unless the
   owner's own message in this run asks for them. Patches stay in the report.
 - Never touch knowledge-base-v2 beyond reading it, and leave cpp-core's patch as
@@ -86,7 +89,10 @@ forgotten, and hands over ready patches.
    Elsewhere, write one minimal edit per repo, touching only the
    pin lines the helper reported, plus any lockfile the repo regenerates with
    its own task (name the task; don't run network installs to produce it).
-   Show each as a unified diff.
+   Show each as a unified diff in the report itself, made with `git diff` in
+   the scratch clone after the edit. Write the diffs before you report; never
+   ask whether to write them, because a report without them leaves the owner
+   the work.
 
 ## Report
 
@@ -99,6 +105,7 @@ line each with the repos it trails in and why, then the patches as below.
 **Full sweep.** First line: how many pins drift and how many need a change from the owner.
 Then a table with one row per tool: fleet values, upstream latest, and status
 per repo (current, behind with a patch, Renovate PR #N, held because ...).
-Then the patches, one fenced diff per repo, smallest first. End with one
+Then the patches, one fenced diff per repo, smallest first, for every repo
+whose status says it needs a change. End with one
 question offering to open a draft pull request per repo with those patches.
 If nothing drifts, say so in one line.

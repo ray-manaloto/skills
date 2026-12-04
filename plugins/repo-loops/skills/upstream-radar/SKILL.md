@@ -34,6 +34,9 @@ deprecation of something in use, a breaking default, a security fix.
 
 ## Ground rules
 
+- The helpers are stdlib-only Python. If `uv run` can't start (for example
+  its cache directory is read-only), run the same command with `python3`
+  instead of `uv run`; don't give up on the step.
 - Read only. Don't push, open issues or pull requests, comment, or run
   `--mark-reviewed`. Moving a tool's `last_reviewed` is a change to dotfiles-v2
   and belongs in a pull request the owner asks for.
@@ -133,6 +136,11 @@ many need anything. Then one line per suggested task:
 ```
 1. **hk 2.16.0, `check_first` default:** hk.pkl:40 sets it explicitly; the new default makes the line redundant. Drop it in dotfiles-v2 and hk-config.
 ```
+
+Every task names the exact file to change, as a path in its repo (with a line
+number where you have one); "the presets" or a folder isn't enough, so open the
+repo and find the file before you write the line. A candidate you can't tie to
+a file isn't a task: leave it out or mention it in one closing sentence.
 
 End a review with the versions to record as reviewed (tool and version), so the
 owner can run `--mark-reviewed --tool ID --through VERSION` once they've read

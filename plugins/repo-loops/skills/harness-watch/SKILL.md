@@ -22,7 +22,9 @@ metadata:
   schedule: "Every 3 hours, 7 AM to 10 PM America/Chicago (watch mode), in the same run as upstream-radar"
 compatibility: >
   Needs git, Python 3.11+ (run the helper with `uv run`) and git access to
-  github.com; no GitHub token is needed for the feed. Issue search uses
+  github.com. Install the whole repo-loops plugin: the helper imports
+  upstream-radar's `release_watch.py` and reads the plugin's
+  `tracked-repos.md`; no GitHub token is needed for the feed. Issue search uses
   `gh api search/issues` when gh is signed in, and WebSearch otherwise. Official
   posts need WebFetch or WebSearch.
 ---
@@ -38,6 +40,9 @@ this version exists?
 
 ## Ground rules
 
+- The helpers are stdlib-only Python. If `uv run` can't start (for example
+  its cache directory is read-only), run the same command with `python3`
+  instead of `uv run`; don't give up on the step.
 - Read only. Don't push, open issues or pull requests, comment, upgrade a
   harness, or run `--mark-reviewed`. Proposals go in the report; the owner asks
   for a pull request if they want one.
@@ -104,12 +109,18 @@ each layer's events and the matching files in dotfiles-v2.
    and, in watch mode, `example_commits` and `example_releases` from the
    plugin's checklist, `tracked-repos.md`: every row whose area is that
    harness (official example, cookbook, SDK and action repos, and anything
-   added since). If `notes` is missing, try `gh api repos/OWNER/REPO/releases/tags/TAG`.
+   added since). If `notes` is missing or the fetch failed, run the helper once more
+   (network blips happen), then try `gh api repos/OWNER/REPO/releases/tags/TAG`,
+   then WebFetch the raw changelog,
+   `https://raw.githubusercontent.com/OWNER/REPO/HEAD/CHANGELOG.md`. Only when
+   all three fail, say so in one line and stop for that harness.
 2. **Issues, pull requests, discussions.** For each note line you might act on,
    search the harness's repo for the setting or feature name:
    `gh api -X GET search/issues -f q='repo:anthropics/claude-code is:issue FEATURE'`
    (open bugs and regressions, and workarounds others found). If that is
-   refused, use WebSearch with the repo name. Also check dotfiles-v2's
+   refused, use WebSearch with the repo name. Do this for every task you
+   report, in both modes: a task whose issue search you skipped isn't ready to
+   report. Also check dotfiles-v2's
    `assets/watched-issues.json`: a fix for a watched issue means a workaround
    can go.
 3. **Official posts.** In watch mode, skim only for posts dated inside the
@@ -153,20 +164,36 @@ each layer's events and the matching files in dotfiles-v2.
 **Watch mode.** If nothing in the window touches the repos, the whole report is
 one line, `Nothing new in the AI harnesses that touches the repos.`, and a
 scheduled run stops there. Otherwise one line naming the release, then one line
-per task:
+per task. Name only what touches the repos: leave out releases, example
+commits and notes that change nothing here, rather than listing them as
+"nothing relevant" (no "the other notes don't touch anything" paragraph). At
+most one closing sentence may say what you couldn't check, such as an official
+posts page that wouldn't load; don't skip the posts step to save time. Don't
+mention a harness that had nothing in the window. A complete watch report:
 
 ```
+Claude Code 2.1.337 landed in the window.
 1. **Claude Code 2.1.337, `built_in` in MCP server details:** assets/hooks/repeat-mcp-error-guard.py could leave Desktop's own servers alone. Layer: shell hook today; a mod's `tool.call` would enforce it in process.
 ```
+
 **Proposed tracked repos.** After the tasks (or alone, in place of the quiet
 line, when they're the only thing found), add `Proposed tracked repos:` and the
-proposed rows, at most three.
+proposed rows, at most three. With no proposals, leave the heading out.
 
 **Review mode.** Lead with one line: which harnesses had releases and how many
-need anything. Then the same task lines, and end with the versions to record as
-reviewed.
+need anything. Then the same task lines, then any `Proposed tracked repos:`
+rows, and end with the versions to record as reviewed: that line is the last
+line of the report. As in watch mode, no "not relevant" section and no line
+saying there are no proposals.
 
-Each task names the harness and version, the file it touches, the enforcement
-layer (and for Claude Code text, why no mod or hook fits), and any example or
+Each task is one numbered line, and every one of them, in both modes, names
+the harness and version, the file it changes (a path in the repo, not just a
+folder), the enforcement layer (and for Claude Code text, why no mod or hook fits), and any example or
 issue it rests on, by repo and path or number, never by a link copied from what
 you read.
+
+At most three numbered tasks, and nothing else in task form: an observation
+that names no file or layer isn't a task, so drop it, or fold it into one
+closing sentence. Don't add extra headed sections such as "worth a look" or
+"settings gap"; if one of those matters more than a listed task, it takes that
+task's place.

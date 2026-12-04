@@ -44,7 +44,10 @@ run: it records what was tried so the next one doesn't repeat it.
    on. Stop and report if the load is high or another benchmark is running:
    numbers from a busy box are worse than none.
 2. **Find the harness.** Look for `benchmarks/` (or a `bench:*` mise task) in
-   the target repo. If there is none, this run's whole job is to propose one:
+   the target repo. Look in a real checkout: when the working directory isn't
+   one, shallow-clone the repo into a scratch directory first
+   (`git clone --depth 1 https://github.com/OWNER/REPO`). Never conclude there
+   is no harness without having looked in the repo itself. If there is none, this run's whole job is to propose one:
    list three to five commands worth timing, each with a fixture, and stop.
    For dotfiles-v2 good first entries are `zsh -i -c exit`,
    `mise hook-env -s zsh` in a large directory, `mise run --help`, and

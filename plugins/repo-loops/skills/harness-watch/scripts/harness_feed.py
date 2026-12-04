@@ -36,8 +36,11 @@ HERE = Path(__file__).resolve().parent
 _spec = importlib.util.spec_from_file_location(
     "release_watch", HERE.parents[1] / "upstream-radar" / "scripts" / "release_watch.py"
 )
-if _spec is None or _spec.loader is None:  # pragma: no cover - plugin layout broken
-    sys.exit("harness_feed: upstream-radar/scripts/release_watch.py not found")
+if _spec is None or _spec.loader is None or not Path(_spec.origin or "").is_file():
+    sys.exit(
+        "harness_feed: needs upstream-radar/scripts/release_watch.py beside this skill; "
+        "install the whole repo-loops plugin"
+    )
 rw = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(rw)
 
