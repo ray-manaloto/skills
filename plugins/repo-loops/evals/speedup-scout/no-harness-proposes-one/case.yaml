@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: no-harness-proposes-one
+expected_outcome: |
+  With no benchmark harness in the repo, the scout proposes three to five commands to time with fixtures and stops, pushing nothing.
