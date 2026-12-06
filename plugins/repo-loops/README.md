@@ -138,7 +138,7 @@ Wall time only: there is no perf or valgrind.
 All are stdlib Python with a PEP 723 header, run with `uv run`. None needs a
 GitHub token: tags come from `git ls-remote` and dates from a depth-1 fetch.
 
-- `skills/upstream-radar/scripts/release_watch.py [--tools FILE] [--list tracked-repos.md --skip-area A] [--repo O/R] [--window H] [--json]`, or `--check-list FILE`
+- `skills/upstream-radar/scripts/release_watch.py [--tools FILE] [--list tracked-repos.md ... --skip-area A] [--repo O/R] [--window H] [--json]`, or `--check-list FILE ...` (`--list` and `--check-list` repeat to merge several lists; `notes` rows are read from GitHub release entries only, never with git)
 - `skills/harness-watch/scripts/harness_feed.py [--list tracked-repos.md] [--window H | --reviewed ID=VER | --tools FILE] [--only ID] [--json]`
 - `skills/drift-sweep/scripts/drift_scan.py DIR... [--latest] [--window H --stuck-hours 24] [--json]`
 - `skills/speedup-scout/scripts/interleave_bench.py --a BASE --b CHANGED --cmd NAME=COMMAND`

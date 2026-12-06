@@ -17,6 +17,18 @@ tracked-repos.md checklist (--list, filtered with --area/--skip-area), and any
 --repo. A checklist row watched for `commits` also lists the default-branch
 commits made inside the window. --check-list only validates the checklist.
 
+A row watched for `notes` is different: its licence lets us read the text of
+its release entries and nothing else, so it is never cloned, fetched or listed
+with git. The watcher reads its releases from the GitHub releases API only
+(api.github.com, with GH_TOKEN or GITHUB_TOKEN when one is set), or failing that
+its releases Atom feed on github.com, and returns the release-entry text; if
+neither can be reached it reports an error and does not fall back to git. A notes row also wins over --tools or --repo for the
+same repository.
+
+--list can be given more than once (the plugin's checklist plus another one,
+such as a shepherd's list); rows are merged by repo, the first list wins, and a
+`notes` row anywhere wins over the others.
+
 Usage:
     uv run release_watch.py --tools PATH/release-review-tools.json \
         --repo jdx/mise-action --repo risu729/hk-config --window 3.25
@@ -28,12 +40,16 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -66,7 +82,11 @@ KINDS = {
     "example",
     "docs",
 }
-WATCH = {"releases", "commits", "both"}
+WATCH = {"releases", "commits", "both", "notes"}
+HARNESS_AREAS = {"claude-code", "codex", "agy"}  # harness-watch's rows
+NOTES_CHARS = (
+    6000  # cap on each release entry's text, so a long entry can't flood a report
+)
 REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$")
 DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -175,6 +195,10 @@ def load_tracked(path: Path) -> tuple[list[dict], list[str]]:
             (row["area"] in AREAS, f"area {row['area']!r} not in {sorted(AREAS)}"),
             (row["kind"] in KINDS, f"kind {row['kind']!r} not in {sorted(KINDS)}"),
             (row["watch"] in WATCH, f"watch {row['watch']!r} not in {sorted(WATCH)}"),
+            (
+                row["watch"] != "notes" or row["area"] not in HARNESS_AREAS,
+                "a notes row needs a non-harness area (only upstream-radar reads it)",
+            ),
             (row["why"] and "http" not in row["why"], "why is empty or has a link"),
             (DATE.match(row["added"]), f"added {row['added']!r} is not YYYY-MM-DD"),
             (row["repo"].lower() not in seen, f"{row['repo']} is listed twice"),
@@ -254,6 +278,144 @@ def watch(repo: str, last_reviewed: str | None, now: datetime, window_h: float) 
     return entry
 
 
+def api_releases(repo: str, timeout: int = 30) -> list[dict]:
+    """Published, non-draft releases from the GitHub releases API, newest first.
+
+    Only the release entries are read: no git, no clone, no repository files.
+    """
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/releases?per_page=20",
+        headers={
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "repo-loops-release-watch",
+        },
+    )
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.load(resp)
+    if not isinstance(data, list):
+        raise TypeError("unexpected releases API answer")
+    return [
+        r
+        for r in data
+        if not r.get("draft") and not r.get("prerelease") and r.get("published_at")
+    ]
+
+
+ATOM = "{http://www.w3.org/2005/Atom}"
+
+
+def feed_releases(repo: str, timeout: int = 30) -> list[dict]:
+    """Release entries from github.com/OWNER/REPO/releases.atom, as api_releases
+    shapes them. The feed holds the release entries and nothing else."""
+    req = urllib.request.Request(
+        f"https://github.com/{repo}/releases.atom",
+        headers={"User-Agent": "repo-loops-release-watch"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        root = ET.fromstring(resp.read())
+    out = []
+    for entry in root.iter(f"{ATOM}entry"):
+        link = entry.find(f"{ATOM}link")
+        href = link.get("href", "") if link is not None else ""
+        tag = href.rsplit("/releases/tag/", 1)[-1] if "/releases/tag/" in href else ""
+        when = entry.findtext(f"{ATOM}updated") or ""
+        if not tag or not when or not STABLE.match(tag):
+            continue  # pre-releases and odd tags have no stable version
+        body = html.unescape(
+            re.sub(r"<[^>]+>", "", entry.findtext(f"{ATOM}content") or "")
+        )
+        out.append({"tag_name": tag, "published_at": when, "body": body})
+    return out
+
+
+def release_entries(repo: str) -> list[dict]:
+    """The releases API, then the Atom feed. Both carry release entries only."""
+    try:
+        return api_releases(repo)
+    except (
+        urllib.error.URLError,
+        OSError,
+        RuntimeError,
+        ValueError,
+        TypeError,
+    ) as api_exc:
+        try:
+            return feed_releases(repo)
+        except (urllib.error.URLError, OSError, ValueError, ET.ParseError) as feed_exc:
+            raise RuntimeError(f"API: {api_exc}; feed: {feed_exc}") from feed_exc
+
+
+def watch_notes(
+    repo: str,
+    last_reviewed: str | None,
+    now: datetime,
+    window_h: float,
+    fetch=None,
+) -> dict:
+    """Like watch(), for a notes-only row: release entries from the API only."""
+    entry: dict = {"repo": repo, "last_reviewed": last_reviewed, "notes_only": True}
+    try:
+        releases = (fetch or release_entries)(repo)
+    except (urllib.error.URLError, OSError, RuntimeError, ValueError, TypeError) as exc:
+        return entry | {
+            "error": f"release notes unavailable ({str(exc)[:160]}); notes-only repo, no git fallback"
+        }
+    if not releases:
+        return entry | {"error": "no published releases"}
+    releases.sort(key=lambda r: r["published_at"], reverse=True)
+    entry["latest"] = releases[0]["tag_name"]
+    if last_reviewed:
+        entry["unreviewed"] = [
+            r["tag_name"]
+            for r in reversed(releases)
+            if vkey(r["tag_name"]) > vkey(last_reviewed)
+        ]
+    recent = []
+    for r in releases[:DATED]:
+        when = r["published_at"]
+        age = (
+            now - datetime.fromisoformat(when.replace("Z", "+00:00"))
+        ).total_seconds() / 3600
+        rel: dict = {
+            "version": r["tag_name"],
+            "tag": r["tag_name"],
+            "tagged_at": when,
+            "age_hours": round(age, 1),
+            "new_in_window": 0 <= age < window_h,
+        }
+        if rel["new_in_window"] or rel["version"] in entry.get("unreviewed", []):
+            body = (r.get("body") or "").strip()
+            rel["notes"] = body[:NOTES_CHARS] + (
+                " [cut]" if len(body) > NOTES_CHARS else ""
+            )
+        recent.append(rel)
+    entry["recent"] = recent
+    entry["new_in_window"] = [r["version"] for r in recent if r["new_in_window"]]
+    return entry
+
+
+def merge_lists(paths: list[Path]) -> tuple[list[dict], list[str]]:
+    """Rows from one or more checklists, merged by repo.
+
+    The first list that names a repo wins, except that a `notes` row anywhere
+    wins, because it is the stricter limit.
+    """
+    merged: dict[str, dict] = {}
+    errors: list[str] = []
+    for path in paths:
+        rows, errs = load_tracked(path)
+        errors.extend(f"{path}: {e}" for e in errs)
+        for row in rows:
+            key = row["repo"].lower()
+            if key not in merged or row["watch"] == "notes":
+                merged[key] = row
+    return list(merged.values()), errors
+
+
 def markdown(results: list[dict], window_h: float) -> str:
     busy = [r for r in results if r.get("commits")]
     failed = [r for r in results if r.get("commits_error")]
@@ -273,10 +435,19 @@ def markdown(results: list[dict], window_h: float) -> str:
         tagged = top.get("tagged_at") or "?"
         age = f" ({top['age_hours']}h ago)" if "age_hours" in top else ""
         unreviewed = ", ".join(r.get("unreviewed", [])) or "-"
+        name = f"{r['repo']} (notes only)" if r.get("notes_only") else r["repo"]
         lines.append(
-            f"| {r['repo']} | {r['latest']} | {tagged}{age} | "
+            f"| {name} | {r['latest']} | {tagged}{age} | "
             f"{', '.join(r['new_in_window']) or '-'} | {unreviewed} |"
         )
+    for r in results:
+        for rel in r.get("recent", []):
+            if rel.get("notes") and rel.get("new_in_window"):
+                lines += [
+                    "",
+                    f"Release notes, {r['repo']} {rel['version']}:",
+                    rel["notes"],
+                ]
     for r in busy:
         lines += ["", f"Commits in {r['repo']}:", *(f"- {c}" for c in r["commits"])]
     for r in failed:
@@ -303,7 +474,13 @@ def main(argv: list[str] | None = None) -> int:
         metavar="ID",
         help="tool id from --tools to leave out (harness-watch covers claude-code and codex)",
     )
-    p.add_argument("--list", type=Path, help="the plugin's tracked-repos.md checklist")
+    p.add_argument(
+        "--list",
+        type=Path,
+        action="append",
+        default=[],
+        help="a tracked-repos.md checklist; repeat to merge several",
+    )
     p.add_argument(
         "--area", action="append", default=[], help="only checklist rows in this area"
     )
@@ -314,15 +491,19 @@ def main(argv: list[str] | None = None) -> int:
         help="leave out checklist rows in this area",
     )
     p.add_argument(
-        "--check-list", type=Path, metavar="FILE", help="validate a checklist and exit"
+        "--check-list",
+        type=Path,
+        action="append",
+        metavar="FILE",
+        help="validate checklists (repeatable, checked together) and exit",
     )
     p.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
 
     if args.check_list:
-        rows, errors = load_tracked(args.check_list)
+        rows, errors = merge_lists(args.check_list)
         for err in errors:
-            print(f"{args.check_list}: {err}", file=sys.stderr)
+            print(err, file=sys.stderr)
         print(f"{len(rows)} valid rows, {len(errors)} problems")
         return 1 if errors else 0
 
@@ -338,10 +519,12 @@ def main(argv: list[str] | None = None) -> int:
                 "grep_paths": tool.get("grep_paths", []),
             }
     commit_repos: list[str] = []
+    notes_repos: list[str] = []
+    notes_area: dict[str, str] = {}
     if args.list:
-        rows, errors = load_tracked(args.list)
+        rows, errors = merge_lists(args.list)
         if errors:
-            p.error(f"{args.list}: " + "; ".join(errors))
+            p.error("; ".join(errors))
         for row in rows:
             if (args.area and row["area"] not in args.area) or row[
                 "area"
@@ -353,9 +536,18 @@ def main(argv: list[str] | None = None) -> int:
                 )
             if row["watch"] in ("commits", "both"):
                 commit_repos.append(row["repo"])
+            if row["watch"] == "notes":
+                notes_repos.append(row["repo"])
+                notes_area[row["repo"].lower()] = row["area"]
     for repo in args.repo:
         watched.setdefault(repo, {"last_reviewed": None})
-    if not watched and not commit_repos:
+    # A notes-only repo is never read with git, even when --tools or --repo names it.
+    notes_keys = {r.lower() for r in notes_repos}
+    notes_extra = {key: {"area": area} for key, area in notes_area.items()}
+    for repo in [r for r in watched if r.lower() in notes_keys]:
+        notes_extra[repo.lower()] |= watched.pop(repo)
+    commit_repos = [r for r in commit_repos if r.lower() not in notes_keys]
+    if not watched and not commit_repos and not notes_repos:
         p.error("give --tools, --list or --repo")
 
     now = datetime.now(UTC)
@@ -369,8 +561,19 @@ def main(argv: list[str] | None = None) -> int:
         commit_results = list(
             pool.map(lambda r: watch_commits(r, now, args.window), commit_repos)
         )
+        results += list(
+            pool.map(
+                lambda r: watch_notes(
+                    r,
+                    notes_extra.get(r.lower(), {}).get("last_reviewed"),
+                    now,
+                    args.window,
+                ),
+                notes_repos,
+            )
+        )
     for r in results:
-        extra = watched[r["repo"]]
+        extra = watched.get(r["repo"]) or notes_extra.get(r["repo"].lower(), {})
         for key in ("id", "area", "keywords", "grep_paths"):
             if extra.get(key):
                 r[key] = extra[key]

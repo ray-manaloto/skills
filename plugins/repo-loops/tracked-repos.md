@@ -17,13 +17,22 @@ so keep the columns and their order:
   `renovate`, `cpp`, `python` or `general`.
 - **Kind:** `tool`, `framework`, `plugin`, `skill`, `cli`, `sdk`, `action`,
   `config`, `example` or `docs`.
-- **Watch:** `releases` (version tags), `commits` (default-branch commits), or
-  `both`.
+- **Watch:** `releases` (version tags), `commits` (default-branch commits),
+  `both`, or `notes`. Use `notes` for a repo whose licence lets us read the text
+  of its release entries and nothing else: the watcher then reads only its
+  GitHub release entries through the API, and nothing ever clones, fetches or
+  opens its code, README, docs, issues or tests. Only upstream-radar reads
+  `notes` rows, so give one a non-harness area.
 - **Why:** one line on what to look for there. Plain text, no links.
 - **Added:** the date the row went in, `YYYY-MM-DD`.
 
 Check the file with
 `uv run plugins/repo-loops/skills/upstream-radar/scripts/release_watch.py --check-list plugins/repo-loops/tracked-repos.md`.
+
+Other lists in the same format (for example a shepherd session's
+tracked-repos file) can be read beside this one: pass each to the watcher with
+its own `--list`. Rows are merged by repo; the first list wins, and a `notes`
+row in any list wins over the others.
 
 A scheduled run never edits this file: it lists proposed rows in its report,
 and they go in through a normal pull request.
@@ -32,6 +41,7 @@ and they go in through a normal pull request.
 
 | Repo | Area | Kind | Watch | Why | Added |
 | --- | --- | --- | --- | --- | --- |
+| Dicklesworthstone/destructive_command_guard | general | tool | notes | dcg, the guard on dotfiles-v2's Claude and Codex Bash hooks; changes to its hook protocol, matchers, packs and config keys. Licence allows reading release entries only | 2026-12-06 |
 | google-gemini/gemini-cli | agy | cli | releases | Sibling Gemini CLI; settings, hooks and MCP conventions agy tends to share | 2026-12-04 |
 | anthropics/claude-agent-sdk-python | claude-code | sdk | both | Headless agent options and hook APIs for scripted runs | 2026-12-04 |
 | anthropics/claude-code-action | claude-code | action | both | Workflow inputs for running Claude Code and plugins in GitHub Actions | 2026-12-04 |

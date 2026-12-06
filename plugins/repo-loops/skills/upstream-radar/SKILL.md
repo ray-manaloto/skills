@@ -15,11 +15,12 @@ description: >
 license: MIT
 metadata:
   author: ray-manaloto
-  version: "0.3.0"
+  version: "0.4.0"
   schedule: "Every 3 hours, 7 AM to 10 PM America/Chicago (watch mode)"
 compatibility: >
   Needs git, Python 3.11+ (run the helper with `uv run`) and git access to
-  github.com; no GitHub token is needed. Uses dotfiles-v2's
+  github.com; no GitHub token is needed. Notes-only rows (dcg) are read from
+  GitHub's release entries over HTTPS instead of git. Uses dotfiles-v2's
   `mise run deps:release-delta` in review mode when that checkout and its .venv
   are present.
 ---
@@ -48,6 +49,19 @@ deprecation of something in use, a breaking default, a security fix.
   doesn't report the same release twice. opencode stays here.
 - Releases only. CI failures, security and Dependabot mail, and GitHub status
   belong to the separate "dotfiles-v2 watch" routine; don't report them here.
+- **Notes-only repos.** A `tracked-repos.md` row watched for `notes` (today
+  Dicklesworthstone/destructive_command_guard, dcg) is under a licence that
+  lets us read the text of its release entries and nothing else; the owner set
+  that limit on 2026-12-06. For such a repo, read only the release titles and
+  notes the watcher returns. Never clone, fetch, `git ls-remote` or `gh api`
+  it beyond its releases; never open its code, README, docs, issues, tests or
+  CHANGELOG file; never run, install, test, analyse or index it. If the
+  watcher's entry has an `error`, the one other read allowed is a web fetch of
+  exactly `https://github.com/OWNER/REPO/releases.atom` or
+  `https://github.com/OWNER/REPO/releases/tag/TAG`; if that fails too, say in
+  the report that its notes couldn't be read, and stop there for that repo.
+  Map its notes only to the owner's own files (for dcg: the hook wiring and
+  pin in dotfiles-v2), never to anything inside the repo.
 - Stay inside the six repos above. knowledge-base-v2 is read like the rest, but
   suggest nothing that would push to it until its self-hosted CI has a fork
   guard.
@@ -84,11 +98,18 @@ deprecation of something in use, a breaking default, a security fix.
    entry has `latest`, `unreviewed`, `recent` (with `age_hours`) and
    `new_in_window`; checklist rows watched for `commits` also carry `commits`,
    the default-branch commits made inside the window (a new preset in
-   risu729's configs shows up here before any release). In review mode, `mise run deps:release-delta -- --json` from
+   risu729's configs shows up here before any release). Checklist rows watched
+   for `notes` come back with `notes_only: true`, release dates from GitHub's
+   release entries, and the entry text as `notes` on each release in scope; the
+   watcher never touches such a repo with git. `--list` can be given more than
+   once, for example the plugin's checklist and another tracked-repos file; the
+   rows are merged by repo, and a `notes` row anywhere wins. In review mode, `mise run deps:release-delta -- --json` from
    dotfiles-v2 gives the same list with notes already matched to files; use it
    when it runs and fall back to the watcher when it doesn't.
 2. **Read the notes** for each release in scope (watch: `new_in_window`;
-   review: `unreviewed`). Try `gh api repos/OWNER/REPO/releases/tags/TAG`; if
+   review: `unreviewed`). For a notes-only repo, the `notes` text in the
+   watcher's output is all there is: follow the notes-only ground rule and
+   skip the rest of this step. Otherwise try `gh api repos/OWNER/REPO/releases/tags/TAG`; if
    that is refused, clone the tag shallowly into a scratch directory
    (`git clone --depth 1 --branch TAG https://github.com/OWNER/REPO`) and read
    the release's section of `CHANGELOG.md`. Skip the read for a release whose
@@ -114,7 +135,9 @@ deprecation of something in use, a breaking default, a security fix.
    | owner/name | general | cli | releases | What to look for there, in one line | YYYY-MM-DD |
    ```
 
-   Only public GitHub repos you have confirmed exist (`git ls-remote`), never a
+   Only public GitHub repos you have confirmed exist (`git ls-remote`; for a
+   repo whose licence limits what agents may do with it, propose a `notes` row
+   and confirm it from its releases page instead), never a
    private repo, host, local path or quote from a session. A scheduled run
    lists proposals in its report and never edits the file; outside a schedule,
    add the rows only when the owner asks, in a pull request, and run
