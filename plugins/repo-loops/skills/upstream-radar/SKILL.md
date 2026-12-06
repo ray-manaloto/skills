@@ -56,10 +56,12 @@ deprecation of something in use, a breaking default, a security fix.
   notes the watcher returns. Never clone, fetch, `git ls-remote` or `gh api`
   it beyond its releases; never open its code, README, docs, issues, tests or
   CHANGELOG file; never run, install, test, analyse or index it. If the
-  watcher's entry has an `error`, the one other read allowed is a web fetch of
+  watcher's entry has an `error`, the one other read allowed is the WebFetch
+  tool (not curl, which goes through the same blocked path as the watcher) on
   exactly `https://github.com/OWNER/REPO/releases.atom` or
-  `https://github.com/OWNER/REPO/releases/tag/TAG`; if that fails too, say in
-  the report that its notes couldn't be read, and stop there for that repo.
+  `https://github.com/OWNER/REPO/releases/tag/TAG`. If that fails too, stop
+  there for that repo: in review mode say in one line that its notes couldn't
+  be read; in watch mode leave it out, so a quiet run stays one line.
   Map its notes only to the owner's own files (for dcg: the hook wiring and
   pin in dotfiles-v2), never to anything inside the repo.
 - Stay inside the six repos above. knowledge-base-v2 is read like the rest, but
