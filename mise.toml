@@ -1,0 +1,14 @@
+#:schema https://mise.jdx.dev/schema/mise.json
+# The repo validity gate, the same contract as the other ray-manaloto repos:
+# `mise run validate` runs in CI; hk.pkl's pre-push hook and the doctor checks gate every push.
+# Developer tools are user-global; CI installs hk and pkl from .github/hk-tools.toml.
+
+[tasks.validate]
+description = "Repo validity gate: hk check --all, then mise doctor project. CI, pre-push and deps:bulk run this same gate."
+run = ["hk check --all", "DOTFILES_DOCTOR_SCOPE=repo mise doctor project"]
+
+[doctor.checks.hk-validate]
+description = "hk.pkl evaluates cleanly with zero warnings"
+timeout = "60s"
+run = "hk validate --deny-warnings"
+hint = "Run `hk validate --deny-warnings` to see the errors or warnings."

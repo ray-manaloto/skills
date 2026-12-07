@@ -1,0 +1,5 @@
+#:schema https://mise.jdx.dev/schema/mise.json
+# CI-only tools for the validate gate. On Ray's hosts these come from the user-global mise config.
+[tools]
+hk = { version = "2.15.0", workflow = "release.yml" }
+pkl = "0.33.1"
