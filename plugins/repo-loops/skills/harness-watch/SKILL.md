@@ -123,11 +123,20 @@ each layer's events and the matching files in dotfiles-v2.
    report. Also check dotfiles-v2's
    `assets/watched-issues.json`: a fix for a watched issue means a workaround
    can go.
-3. **Official posts.** In watch mode, skim only for posts dated inside the
-   window; in review mode, since the last review. Sources are in
-   `references/sources.md` (Anthropic news and engineering blogs, the Claude
-   Code changelog page, OpenAI's Codex changelog, the Antigravity changelog and
-   blog). If a page can't be fetched, say which in one clause and move on.
+3. **Changelog pages and official posts.** Every run, in both modes, WebFetch
+   these three pages, even when the feed found no new tag, because they list
+   changes the tags and `CHANGELOG.md` sections miss:
+   - `https://code.claude.com/docs/en/changelog` (Claude Code)
+   - `https://developers.openai.com/codex/changelog` (Codex)
+   - `https://antigravity.google/docs/changelog` (agy, CLI tab)
+
+   A general web search doesn't replace these fetches. If a fetch fails, retry it
+   once, then WebSearch for that page's newest entry; a page that's still
+   unread is a skip, and the report has to say so (see Report). Then skim
+   the other posts in `references/sources.md` (Anthropic news and engineering
+   blogs, openai.com news, the Antigravity blog). In watch mode, count only
+   entries dated inside the window; in review mode, everything since the last
+   review.
 4. **Example code.** For a feature you'd propose, look in the example repos'
    new commits (and their trees, by shallow clone, if needed) for a working
    pattern to cite by path, for example a hook or plugin in
@@ -161,14 +170,18 @@ each layer's events and the matching files in dotfiles-v2.
 
 ## Report
 
-**Watch mode.** If nothing in the window touches the repos, the whole report is
-one line, `Nothing new in the AI harnesses that touches the repos.`, and a
-scheduled run stops there. Otherwise one line naming the release, then one line
+**Watch mode.** If nothing in the window touches the repos and all three
+changelog pages were read, the whole report is one line, `Nothing new in the
+AI harnesses that touches the repos.`, and a scheduled run stops there. If a
+changelog page was skipped, the quiet line becomes `Nothing new in the AI
+harnesses that touches the repos, but I couldn't read: PAGES.`, naming each
+skipped page by harness. A run that skipped a page is never quiet, so its
+caller posts it, and a skip can't vanish silently. Otherwise one line naming the release, then one line
 per task. Name only what touches the repos: leave out releases, example
 commits and notes that change nothing here, rather than listing them as
 "nothing relevant" (no "the other notes don't touch anything" paragraph). At
-most one closing sentence may say what you couldn't check, such as an official
-posts page that wouldn't load; don't skip the posts step to save time. Don't
+most one closing sentence may say what you couldn't check. It must name any
+skipped changelog page. Don't skip step 3 to save time. Don't
 mention a harness that had nothing in the window. A complete watch report:
 
 ```
