@@ -67,7 +67,7 @@ forgotten, and hands over ready patches.
    their own.
 3. **Explain each finding** before proposing anything:
    - **Renovate already on it:** look for an open pull request in that repo
-     whose title names the tool (`gh api 'search/issues?q=repo:ray-manaloto/REPO+is:pr+is:open+TOOL'`).
+     whose title names the tool (`gh api -X GET search/issues -f q='repo:ray-manaloto/REPO is:pull-request is:open TOOL'`).
      If one exists, report it by number and don't patch.
    - **Held on purpose:** read the repo's `renovate.json` (and the
      renovate-config presets it extends) for a `packageRules` entry that

@@ -125,7 +125,10 @@ deprecation of something in use, a breaking default, a security fix.
    matched are not: Renovate handles those.
 4. **Pick at most three.** Rank by what breaks or saves the most, and drop
    anything already open as a pull request or issue in the target repo (search
-   with `gh api 'search/issues?q=repo:OWNER/REPO+is:open+TERM'`).
+   with `gh api -X GET search/issues -f q='repo:OWNER/REPO is:open is:issue TERM'`
+   and again with `is:pull-request`; GitHub now rejects a search without one of
+   the two with HTTP 422. If search is refused, list
+   `repos/OWNER/REPO/pulls?state=open` and `issues?state=open` and grep the titles).
 5. **Propose tracked repos.** When this run's research turns up a public
    tool, framework, plugin, skill, CLI, SDK, action or example repo worth
    re-checking as it updates (for example a project a release note or commit
