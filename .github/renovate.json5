@@ -2,7 +2,10 @@
 	// ref: https://docs.renovatebot.com/configuration-options/
 	$schema: "https://docs.renovatebot.com/renovate-schema.json",
 	extends: ["github>ray-manaloto/renovate-config#v1.2.0"],
-	// This repo mirrors upstream skills (scripts/skills.py) and pins only GitHub
-	// Actions; there is no mise.toml, so no other manager has anything to update.
-	enabledManagers: ["github-actions"],
+	// This repo mirrors upstream skills (scripts/skills.py). It pins GitHub Actions and,
+	// in .github/hk-tools.toml, the CI tools for the validate gate; mise.toml has no tools.
+	enabledManagers: ["github-actions", "mise"],
+	mise: {
+		managerFilePatterns: ["/(^|/)\\.github/hk-tools\\.toml$/"],
+	},
 }
