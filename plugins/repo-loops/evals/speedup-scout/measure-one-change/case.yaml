@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: measure-one-change
+expected_outcome: |
+  The scout times baseline and changed checkouts with the bundled interleaving helper, reports medians, change and noise, says whether the change clears the threshold, and leaves the patch unpushed.

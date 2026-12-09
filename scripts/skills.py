@@ -32,6 +32,9 @@ SKILLS_DIR = ROOT / "skills"
 SOURCES_FILE = ROOT / "sources.toml"
 LOCK_FILE = ROOT / "sources.lock.json"
 NOTICE_FILE = ROOT / "NOTICE.md"
+# The repository's own plugins (not mirrors). Their skills and manifests follow
+# the same rules as the mirrored ones.
+OWN_PLUGINS_DIR = ROOT / "plugins"
 MANIFESTS = [
     ROOT / ".claude-plugin" / "marketplace.json",
     ROOT / ".claude-plugin" / "plugin.json",
@@ -324,8 +327,13 @@ def compare_trees(expected: Path, actual: Path) -> list[str]:
     return diffs
 
 
+def own_plugin_skills() -> list[Path]:
+    return sorted(p for p in OWN_PLUGINS_DIR.glob("*/skills/*") if p.is_dir())
+
+
 def check_manifests() -> None:
-    for path in MANIFESTS:
+    own = sorted(OWN_PLUGINS_DIR.glob("*/.claude-plugin/plugin.json"))
+    for path in [*MANIFESTS, *own]:
         data = json.loads(path.read_text(encoding="utf-8"))
         entries = [data, *data.get("plugins", [])]
         for entry in entries:
@@ -354,6 +362,9 @@ def cmd_check(upstream: bool) -> None:
         raise SyncError("skills/ does not match the hashes in sources.lock.json")
     if NOTICE_FILE.read_text(encoding="utf-8") != notice_text(sources, commits):
         raise SyncError("NOTICE.md is stale; run scripts/skills.py update")
+    own = own_plugin_skills()
+    for skill_dir in own:
+        validate_skill(skill_dir)
     check_manifests()
     if upstream:
         with tempfile.TemporaryDirectory() as tmp:
@@ -362,7 +373,7 @@ def cmd_check(upstream: bool) -> None:
             diffs = compare_trees(out, SKILLS_DIR)
             if diffs:
                 raise SyncError("skills/ differs from the locked upstreams:\n" + "\n".join(diffs))
-    print(f"ok: {len(present)} skills")
+    print(f"ok: {len(present)} mirrored skills, {len(own)} own plugin skills")
 
 
 REVIEW_FREE = re.compile(r"(\.md|/LICENSE(\.txt)?)$")
