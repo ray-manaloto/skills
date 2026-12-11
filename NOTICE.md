@@ -12,5 +12,5 @@ are granted.
 
 | Skill | Upstream | Path | Commit | License | Excluded |
 | --- | --- | --- | --- | --- | --- |
-| `codeql` | [github/awesome-copilot](https://github.com/github/awesome-copilot) | [`skills/codeql`](https://github.com/github/awesome-copilot/tree/a79765242d31b158ce279f11a88f7eb155a52aea/skills/codeql) | `a797652` | MIT | none |
+| `codeql` | [github/awesome-copilot](https://github.com/github/awesome-copilot) | [`skills/codeql`](https://github.com/github/awesome-copilot/tree/661f6a79af554bc8dde726805b757a35b3a6224a/skills/codeql) | `661f6a7` | MIT | none |
 | `shipkit` | [ray-manaloto/shipkit](https://github.com/ray-manaloto/shipkit) | [`skills/shipkit`](https://github.com/ray-manaloto/shipkit/tree/1a9e6221052e337783a8ed5c7743c9b5d8a47677/skills/shipkit) | `1a9e622` | MIT | none |
