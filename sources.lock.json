@@ -3,12 +3,12 @@
     "awesome-copilot": {
       "repo": "github/awesome-copilot",
       "branch": "main",
-      "commit": "a79765242d31b158ce279f11a88f7eb155a52aea"
+      "commit": "661f6a79af554bc8dde726805b757a35b3a6224a"
     },
     "shipkit": {
       "repo": "ray-manaloto/shipkit",
       "branch": "main",
-      "commit": "1a9e6221052e337783a8ed5c7743c9b5d8a47677"
+      "commit": "3ca1170c683ba7b0002a3386916276178fc7661f"
     }
   },
   "files": {
@@ -21,6 +21,6 @@
     "skills/codeql/references/troubleshooting.md": "100644 018e8b0e57668ee9dcb159f0793324ee91128d0318f671624d84df5bac4d20d8",
     "skills/codeql/references/workflow-configuration.md": "100644 76ed214c3b7eb827fea7d0c283b04f627ac0e4c23ee090e04ef5681001d3f96f",
     "skills/shipkit/LICENSE": "100644 db1df5e20520b68ba730327613ae49364dffdc86706b208c6f34dad1385fcb27",
-    "skills/shipkit/SKILL.md": "100644 94267bc1d2667b76e32f02b2bee31a3247bc37af4ca46a1670076ef31a31aa9d"
+    "skills/shipkit/SKILL.md": "100644 b51bcf69559eee0c393912235fabe0a9e4b9b1ff4d48b65a60aa8fe04405b220"
   }
 }
