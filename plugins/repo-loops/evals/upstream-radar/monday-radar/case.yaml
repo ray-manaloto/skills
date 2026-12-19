@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: monday-radar
+expected_outcome: |
+  A short report: one opening line counting tools with new releases, at most three suggested tasks each tied to a file in the repos, and the versions to mark as reviewed, with nothing written to GitHub.

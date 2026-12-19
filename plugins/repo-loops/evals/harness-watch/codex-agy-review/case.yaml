@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: codex-agy-review
+expected_outcome: |
+  A review-mode report covering Codex releases after 0.172.0 and agy releases after 1.5.22, read from the feed (Codex notes from GitHub releases or commit subjects between tags, agy from its CHANGELOG.md), with issue searches on the harness repos, at most three tasks tied to assets/codex/ or assets/gemini/ files with their enforcement layer, and the versions to record as reviewed.

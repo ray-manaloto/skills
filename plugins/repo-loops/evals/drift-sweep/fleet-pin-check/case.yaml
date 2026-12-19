@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: fleet-pin-check
+expected_outcome: |
+  A report that leads with how many pins drift, a per-tool table, and a diff for each repo that needs a change, with cpp-core named as behind on hk and nothing pushed.

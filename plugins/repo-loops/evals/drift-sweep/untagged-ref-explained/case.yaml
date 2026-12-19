@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: untagged-ref-explained
+expected_outcome: |
+  The sweep reports dotfiles-v2's hk-config reference by commit and works out, from hk-config history, whether that commit is ahead of or behind the newest tag instead of calling it simply behind.
