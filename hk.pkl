@@ -1,0 +1,21 @@
+// The repo validity gate (mise.toml task `validate`). Top-level steps give the check, fix and
+// pre-commit hooks; pre-push runs the same steps, so a push is gated like CI.
+amends "package://github.com/jdx/hk/releases/download/v2.15.0/hk@2.15.0#/Config.pkl"
+
+min_hk_version = "2.15.0"
+
+local gate = new Mapping<String, Step> {
+  // Offline: sources.toml, sources.lock.json, the file hashes, NOTICE.md and the plugin manifests.
+  // CI also runs `check --upstream`, which rebuilds from the locked upstream commits over the network.
+  ["skills-check"] = new Step {
+    check = "python3 scripts/skills.py check"
+  }
+}
+
+steps = gate
+
+hooks {
+  ["pre-push"] {
+    steps = gate
+  }
+}
