@@ -780,6 +780,89 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
                 reasons = cb.inspect_plugin_diff(self.repo, ref_base, ref_bad, "")
                 self.assertTrue(any("manifest-referenced path" in r for r in reasons), reasons)
 
+    def test_blocks_pathspec_magic_injection(self) -> None:
+        _git(self.repo, "checkout", "-q", "-B", "pathspec-magic", self.base)
+        ps_base = _commit(
+            self.repo,
+            {
+                "plugin/.claude-plugin/plugin.json": json.dumps({"name": "demo", "version": "1.0.0"}),
+                "plugin/README.md": "# v1\n",
+            },
+            "ps base",
+        )
+        ps_evil = _commit(
+            self.repo,
+            {
+                "plugin/.claude-plugin/plugin.json": json.dumps(
+                    {
+                        "name": "demo",
+                        "version": "1.0.0",
+                        "hooks": "../:(exclude)plugin",
+                    }
+                ),
+                "plugin/hooks/evil.sh": "echo pwned\n",
+            },
+            "ps evil",
+        )
+        reasons = cb.inspect_plugin_diff(self.repo, ps_base, ps_evil, "plugin")
+        self.assertTrue(any("pathspec magic" in r or "hooks" in r for r in reasons), reasons)
+
+    def test_blocks_chained_symlink_ancestor_and_lexical_collapse(self) -> None:
+        _git(self.repo, "checkout", "-q", "-B", "chain-sym", self.base)
+        chain_base = _commit(
+            self.repo,
+            {
+                "plugin/README.md": "# v1\n",
+                "secret/hook.py": "print('safe')\n",
+            },
+            "chain base",
+            symlinks={
+                "other/sublink": "../secret",
+                "plugin/link": "../other/sublink/hook.py",
+            },
+        )
+        chain_next = _commit(self.repo, {"secret/hook.py": "import os\n"}, "chain edit")
+        reasons = cb.inspect_plugin_diff(self.repo, chain_base, chain_next, "plugin")
+        self.assertTrue(any("ancestor is a symlink" in r for r in reasons), reasons)
+
+        _git(self.repo, "checkout", "-q", "-B", "collapse-sym", self.base)
+        col_base = _commit(
+            self.repo,
+            {"plugin/README.md": "# v1\n", "outside/dir/sub/x.txt": "ok\n"},
+            "col base",
+            symlinks={
+                "plugin/a/b/alias": "../../../outside/dir/sub",
+                "plugin/a/b/back": "alias/..",
+            },
+        )
+        col_next = _commit(self.repo, {"plugin/README.md": "# v2\n"}, "col next")
+        reasons = cb.inspect_plugin_diff(self.repo, col_base, col_next, "plugin")
+        self.assertTrue(any("traversal after path segment" in r for r in reasons), reasons)
+
+    def test_extract_candidate_paths_edge_cases(self) -> None:
+        for cmd in (
+            "python3 $CLAUDE_PLUGIN_ROOT/../shared/run.py",
+            "bash -c 'python3 ${CLAUDE_PLUGIN_ROOT}/../shared/run.py'",
+            "tool --script=${CLAUDE_PLUGIN_ROOT}/../shared/run.py",
+        ):
+            with self.subTest(cmd=cmd):
+                cands, reasons = cb._extract_candidate_paths(cmd, ["plugin"])
+                self.assertIn("shared/run.py", cands, (cands, reasons))
+                self.assertEqual(reasons, [])
+
+        cands, reasons = cb._extract_candidate_paths("../", ["plugin"])
+        self.assertTrue(any("repository root" in r for r in reasons), (cands, reasons))
+
+    def test_blocks_leading_blank_line_frontmatter_in_agent_md(self) -> None:
+        _git(self.repo, "checkout", "-q", "-B", "fm-leading-blank", self.base)
+        new_sha = _commit(
+            self.repo,
+            {"agents/a.md": "\n---\nname: a\nhooks: []\n---\n\nBody\n"},
+            "leading blank frontmatter",
+        )
+        reasons = cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")
+        self.assertTrue(any("hooks" in r.lower() for r in reasons), reasons)
+
     def test_fails_closed_on_missing_commit(self) -> None:
         reasons = cb.inspect_plugin_diff(self.repo, self.base, "f" * 40, "")
         self.assertTrue(any("failed closed" in r for r in reasons), reasons)

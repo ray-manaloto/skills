@@ -68,7 +68,7 @@ FORBIDDEN_FRONTMATTER_KEY_RE = re.compile(
     r"^[ \t]*(hooks|mcpservers|mcp_servers|mcp-servers|permissionmode)[ \t]*:",
     re.IGNORECASE,
 )
-PLUGIN_ROOT_VAR_RE = re.compile(r"\$\{(?:CLAUDE_PLUGIN_ROOT|PLUGIN_ROOT)\}/?")
+PLUGIN_ROOT_VAR_RE = re.compile(r"\$(?:\{(?:CLAUDE_PLUGIN_ROOT|PLUGIN_ROOT)\}|(?:CLAUDE_PLUGIN_ROOT|PLUGIN_ROOT)(?![A-Za-z0-9_]))/?")
 
 
 class CatalogError(Exception):
@@ -122,7 +122,11 @@ def git(
     check: bool = True,
     text: bool = True,
 ) -> subprocess.CompletedProcess:
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_LITERAL_PATHSPECS": "1",
+    }
     return subprocess.run(
         ["git", "-c", "credential.helper=", *args],
         cwd=cwd,
@@ -552,11 +556,19 @@ def _check_frontmatter(
     lines = [line.removesuffix("\r") for line in text.split("\n")]
     if lines:
         lines[0] = lines[0].removeprefix("\ufeff")
-    if not lines or lines[0].rstrip(" \t") != "---":
+    if not lines:
+        return f"{path}: missing YAML frontmatter" if require_frontmatter else None
+    start_idx = 0
+    if not require_frontmatter:
+        while start_idx < len(lines) and not lines[start_idx].strip():
+            start_idx += 1
+        if start_idx >= len(lines):
+            return None
+    if lines[start_idx].rstrip(" \t") != "---":
         if require_frontmatter:
             return f"{path}: missing YAML frontmatter"
         return None
-    for line in lines[1:]:
+    for line in lines[start_idx + 1 :]:
         if any(ch in line for ch in ("\r", "\x85", "\u2028", "\u2029")):
             return f"{path}: embedded line separator in YAML frontmatter"
         if line.rstrip(" \t") in ("---", "..."):
@@ -626,6 +638,33 @@ def _is_within_subpath(path: str, subpath: str) -> bool:
     return path == subpath or path.startswith(f"{subpath}/")
 
 
+def _check_path_ancestors(repo_dir: Path, commit: str, path: str, label: str) -> list[str]:
+    if not path:
+        return []
+    parts = path.split("/")
+    ancestors = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
+    proc = git("ls-tree", "-z", commit, "--", *ancestors, cwd=repo_dir, text=False)
+    reasons: list[str] = []
+    for mode, _obj_type, anc_path in _parse_ls_tree_z(proc.stdout):
+        if mode == "120000":
+            reasons.append(f"{label} or ancestor is a symlink at {commit[:7]}: {anc_path}")
+    return reasons
+
+
+def _has_parent_traversal_after_segment(raw_target: str) -> bool:
+    """Return True if target uses `..` after a non-`..` path segment (e.g. `alias/..`)."""
+    seen_segment = False
+    for seg in raw_target.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            if seen_segment:
+                return True
+        else:
+            seen_segment = True
+    return False
+
+
 def _collect_symlink_targets_and_check_ancestors(
     repo_dir: Path,
     commit: str,
@@ -636,12 +675,7 @@ def _collect_symlink_targets_and_check_ancestors(
     reasons: list[str] = []
 
     if subpath:
-        parts = subpath.split("/")
-        ancestors = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
-        proc = git("ls-tree", "-z", commit, "--", *ancestors, cwd=repo_dir, text=False)
-        for mode, _obj_type, path in _parse_ls_tree_z(proc.stdout):
-            if mode == "120000":
-                reasons.append(f"subpath or ancestor is a symlink at {commit[:7]}: {path}")
+        reasons.extend(_check_path_ancestors(repo_dir, commit, subpath, "subpath"))
 
     visited_roots: set[str] = set()
     pending_roots: list[str] = [subpath] if subpath else [""]
@@ -667,6 +701,12 @@ def _collect_symlink_targets_and_check_ancestors(
                     f"absolute or empty symlink target at {commit[:7]} {link_path}: {raw_target!r}"
                 )
                 continue
+            if _has_parent_traversal_after_segment(raw_target):
+                reasons.append(
+                    f"ambiguous symlink traversal after path segment at {commit[:7]} "
+                    f"{link_path} -> {raw_target!r}"
+                )
+                continue
             base_dir = posixpath.dirname(link_path)
             resolved = posixpath.normpath(
                 posixpath.join(base_dir, raw_target) if base_dir else raw_target
@@ -684,6 +724,9 @@ def _collect_symlink_targets_and_check_ancestors(
                         f"symlink points to repository root at {commit[:7]} {link_path}"
                     )
                     continue
+                reasons.extend(
+                    _check_path_ancestors(repo_dir, commit, resolved, "external symlink target")
+                )
                 if resolved not in external_targets:
                     external_targets.add(resolved)
                     if resolved not in visited_roots:
@@ -707,18 +750,36 @@ def _iter_strings(obj: object) -> list[str]:
     return []
 
 
+def _tokenize_shell_recursive(value: str, depth: int = 0) -> list[str]:
+    if depth >= 4:
+        return [value]
+    try:
+        raw_tokens = shlex.split(value)
+    except ValueError:
+        raw_tokens = value.split()
+    tokens: list[str] = []
+    for tok in raw_tokens:
+        if any(ws in tok for ws in (" ", "\t")) and tok != value:
+            tokens.extend(_tokenize_shell_recursive(tok, depth + 1))
+        else:
+            tokens.append(tok)
+    return tokens
+
+
 def _extract_candidate_paths(value: str, base_dirs: list[str]) -> tuple[set[str], list[str]]:
     candidates: set[str] = set()
     reasons: list[str] = []
-    try:
-        tokens = shlex.split(value)
-    except ValueError:
-        tokens = value.split()
-    for token in tokens:
+    for raw_token in _tokenize_shell_recursive(value):
+        if not raw_token or raw_token.startswith(("http://", "https://")):
+            continue
+        token = raw_token.split("=", 1)[1] if raw_token.startswith("-") and "=" in raw_token else raw_token
         if not token or token.startswith(("-", "http://", "https://")):
             continue
         has_root_var = bool(PLUGIN_ROOT_VAR_RE.search(token))
         cleaned = PLUGIN_ROOT_VAR_RE.sub("", token).lstrip("/")
+        if cleaned.startswith(":("):
+            reasons.append(f"manifest path reference contains git pathspec magic: {token!r}")
+            continue
         if not has_root_var and "/" not in token and not token.startswith("."):
             continue
         if not has_root_var and token.startswith("/"):
@@ -730,8 +791,13 @@ def _extract_candidate_paths(value: str, base_dirs: list[str]) -> tuple[set[str]
             if resolved == ".." or resolved.startswith(("../", "/")):
                 reasons.append(f"manifest path reference escapes repository root: {token!r}")
                 continue
-            if resolved != ".":
-                candidates.add(resolved)
+            if resolved == ".":
+                reasons.append(f"manifest path reference points to repository root: {token!r}")
+                continue
+            if resolved.startswith(":("):
+                reasons.append(f"manifest path reference contains git pathspec magic: {token!r}")
+                continue
+            candidates.add(resolved)
     return candidates, reasons
 
 
@@ -765,6 +831,10 @@ def _collect_manifest_referenced_paths(
                 continue
             for text in _iter_strings(manifest[key]):
                 cands, cand_reasons = _extract_candidate_paths(text, base_dirs)
+                for cand in cands:
+                    reasons.extend(
+                        _check_path_ancestors(repo_dir, commit, cand, "manifest-referenced path")
+                    )
                 referenced.update(cands)
                 reasons.extend(cand_reasons)
     return referenced, reasons

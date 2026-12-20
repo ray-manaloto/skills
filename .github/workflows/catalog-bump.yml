@@ -63,7 +63,7 @@ jobs:
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
         run: |
           pr="$(gh pr list --head "${BUMP_BRANCH}" --state open --json number,isCrossRepository,author \
-            --jq "[.[] | select(.isCrossRepository == false and (.author.login == \"${APP_SLUG}\" or .author.login == \"${APP_SLUG}[bot]\" or .author.login == \"app/${APP_SLUG}\"))][0].number // empty")"
+            --jq "[.[] | select(.isCrossRepository == false and .author.is_bot == true and (.author.login == \"app/${APP_SLUG}\" or .author.login == \"${APP_SLUG}[bot]\"))][0].number // empty")"
           if git diff --quiet -- catalog/apm.yml; then
             echo "Catalog pins unchanged."
             if [[ -n "${pr}" ]]; then
@@ -82,7 +82,11 @@ jobs:
           bot_id="$(gh api "/users/${APP_SLUG}%5Bbot%5D" --jq .id)"
           git config user.name "${APP_SLUG}[bot]"
           git config user.email "${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com"
-          git fetch origin "${BUMP_BRANCH}" 2>/dev/null || true
+          if [[ -n "${pr}" ]]; then
+            git fetch origin "${BUMP_BRANCH}"
+          else
+            git fetch origin "${BUMP_BRANCH}" 2>/dev/null || true
+          fi
           git switch --create "${BUMP_BRANCH}"
           git add catalog/apm.yml
           git commit --quiet --message "${title}"
