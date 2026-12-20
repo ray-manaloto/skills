@@ -18,7 +18,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import posixpath
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -41,13 +43,32 @@ GITHUB_URL_RE = re.compile(
 PLUGIN_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
 SENSITIVE_DIRS = frozenset({"hooks", "scripts", "bin", "workflows", "monitors"})
-SENSITIVE_FILENAMES = frozenset({".mcp.json", "mcp_config.json", "mcp.json", "hooks.json"})
+SENSITIVE_FILENAMES = frozenset(
+    {
+        ".mcp.json",
+        "mcp_config.json",
+        "mcp.json",
+        "hooks.json",
+        "apm.yml",
+        "apm.yaml",
+        ".lsp.json",
+        "lsp.json",
+        "settings.json",
+        "gemini-extension.json",
+    }
+)
 SENSITIVE_MANIFEST_KEYS = frozenset(
     {"hooks", "mcpServers", "lspServers", "userConfig", "workflows"}
 )
+MANIFEST_PATH_REF_KEYS = frozenset({"hooks", "mcpServers", "lspServers"})
+FRONTMATTER_SCAN_DIRS = frozenset({"agents", "commands", "skills"})
 SPECIAL_GIT_MODES = frozenset({"120000", "160000"})
 FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z_][\w-]*):(?:\s*(.*))?$")
-HOOKS_KEY_RE = re.compile(r"^[ \t]*hooks[ \t]*:", re.MULTILINE)
+FORBIDDEN_FRONTMATTER_KEY_RE = re.compile(
+    r"^[ \t]*(hooks|mcpservers|mcp_servers|mcp-servers|permissionmode)[ \t]*:",
+    re.IGNORECASE,
+)
+PLUGIN_ROOT_VAR_RE = re.compile(r"\$\{(?:CLAUDE_PLUGIN_ROOT|PLUGIN_ROOT)\}/?")
 
 
 class CatalogError(Exception):
@@ -519,13 +540,22 @@ def _check_manifest_change(
     return reasons
 
 
-def _frontmatter_has_hooks(text: str, path: str) -> str | None:
+def _check_frontmatter(
+    text: str,
+    path: str,
+    *,
+    require_frontmatter: bool,
+) -> str | None:
     # Split only on ASCII LF (stripping trailing CR) and reject embedded CR or
     # YAML 1.1 line separators (\x85, \u2028, \u2029) so alternate parsers
-    # cannot split a line into a hidden delimiter or `hooks:` key.
+    # cannot split a line into a hidden delimiter or forbidden key.
     lines = [line.removesuffix("\r") for line in text.split("\n")]
+    if lines:
+        lines[0] = lines[0].removeprefix("\ufeff")
     if not lines or lines[0].rstrip(" \t") != "---":
-        return f"{path}: missing YAML frontmatter"
+        if require_frontmatter:
+            return f"{path}: missing YAML frontmatter"
+        return None
     for line in lines[1:]:
         if any(ch in line for ch in ("\r", "\x85", "\u2028", "\u2029")):
             return f"{path}: embedded line separator in YAML frontmatter"
@@ -535,18 +565,21 @@ def _frontmatter_has_hooks(text: str, path: str) -> str | None:
             return f"{path}: ambiguous indented frontmatter delimiter"
         if not line.strip() or line.lstrip().startswith("#"):
             continue
-        if HOOKS_KEY_RE.match(line):
-            return f"{path}: YAML frontmatter contains 'hooks:'"
+        match = FORBIDDEN_FRONTMATTER_KEY_RE.match(line)
+        if match:
+            return f"{path}: YAML frontmatter contains forbidden key {match.group(1)!r}"
         if line[0] not in (" ", "\t") and not FRONTMATTER_KEY_RE.match(line):
             return f"{path}: unparseable frontmatter line {line!r}"
     return f"{path}: unclosed YAML frontmatter"
 
 
-def _check_skill_md_change(
+def _check_markdown_frontmatter_change(
     repo_dir: Path,
     old_sha: str,
     new_sha: str,
     entry: DiffEntry,
+    *,
+    require_frontmatter: bool,
 ) -> list[str]:
     reasons: list[str] = []
     checks = []
@@ -560,10 +593,181 @@ def _check_skill_md_change(
         except (CatalogError, subprocess.CalledProcessError, UnicodeDecodeError) as exc:
             reasons.append(f"{entry.path} ({label}): unreadable ({exc})")
             continue
-        issue = _frontmatter_has_hooks(text, f"{entry.path} ({label})")
+        issue = _check_frontmatter(
+            text, f"{entry.path} ({label})", require_frontmatter=require_frontmatter
+        )
         if issue:
             reasons.append(issue)
     return reasons
+
+
+def _parse_ls_tree_z(data: bytes) -> list[tuple[str, str, str]]:
+    """Parse `git ls-tree -z` into `(mode, obj_type, path)` tuples."""
+    if not data:
+        return []
+    items: list[tuple[str, str, str]] = []
+    for rec in data.split(b"\x00"):
+        if not rec:
+            continue
+        meta_b, sep, path_b = rec.partition(b"\t")
+        if not sep:
+            raise CatalogError(f"malformed git ls-tree record: {rec!r}")
+        meta = meta_b.decode("utf-8", errors="replace").split(" ")
+        if len(meta) != 3:
+            raise CatalogError(f"malformed git ls-tree metadata: {meta_b!r}")
+        path = path_b.decode("utf-8")
+        items.append((meta[0], meta[1], path))
+    return items
+
+
+def _is_within_subpath(path: str, subpath: str) -> bool:
+    if not subpath:
+        return True
+    return path == subpath or path.startswith(f"{subpath}/")
+
+
+def _collect_symlink_targets_and_check_ancestors(
+    repo_dir: Path,
+    commit: str,
+    subpath: str,
+) -> tuple[set[str], list[str]]:
+    """Return `(external_targets, blocking_reasons)` for symlinks at `commit`."""
+    external_targets: set[str] = set()
+    reasons: list[str] = []
+
+    if subpath:
+        parts = subpath.split("/")
+        ancestors = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
+        proc = git("ls-tree", "-z", commit, "--", *ancestors, cwd=repo_dir, text=False)
+        for mode, _obj_type, path in _parse_ls_tree_z(proc.stdout):
+            if mode == "120000":
+                reasons.append(f"subpath or ancestor is a symlink at {commit[:7]}: {path}")
+
+    visited_roots: set[str] = set()
+    pending_roots: list[str] = [subpath] if subpath else [""]
+    while pending_roots:
+        root = pending_roots.pop()
+        if root in visited_roots:
+            continue
+        visited_roots.add(root)
+        args = ["ls-tree", "-r", "-z", commit]
+        if root:
+            args.extend(["--", root])
+        proc = git(*args, cwd=repo_dir, text=False)
+        for mode, _obj_type, link_path in _parse_ls_tree_z(proc.stdout):
+            if mode != "120000":
+                continue
+            try:
+                raw_target = _read_git_blob(repo_dir, commit, link_path).decode("utf-8")
+            except (CatalogError, subprocess.CalledProcessError, UnicodeDecodeError) as exc:
+                reasons.append(f"unreadable symlink target at {commit[:7]} {link_path}: {exc}")
+                continue
+            if not raw_target or raw_target.startswith("/"):
+                reasons.append(
+                    f"absolute or empty symlink target at {commit[:7]} {link_path}: {raw_target!r}"
+                )
+                continue
+            base_dir = posixpath.dirname(link_path)
+            resolved = posixpath.normpath(
+                posixpath.join(base_dir, raw_target) if base_dir else raw_target
+            )
+            if resolved == ".." or resolved.startswith(("../", "/")):
+                reasons.append(
+                    f"symlink escapes repository root at {commit[:7]} {link_path} -> {raw_target!r}"
+                )
+                continue
+            if resolved == ".":
+                resolved = ""
+            if subpath and not _is_within_subpath(resolved, subpath):
+                if not resolved:
+                    reasons.append(
+                        f"symlink points to repository root at {commit[:7]} {link_path}"
+                    )
+                    continue
+                if resolved not in external_targets:
+                    external_targets.add(resolved)
+                    if resolved not in visited_roots:
+                        pending_roots.append(resolved)
+    return external_targets, reasons
+
+
+def _iter_strings(obj: object) -> list[str]:
+    if isinstance(obj, str):
+        return [obj]
+    if isinstance(obj, list):
+        out: list[str] = []
+        for item in obj:
+            out.extend(_iter_strings(item))
+        return out
+    if isinstance(obj, dict):
+        out = []
+        for val in obj.values():
+            out.extend(_iter_strings(val))
+        return out
+    return []
+
+
+def _extract_candidate_paths(value: str, base_dirs: list[str]) -> tuple[set[str], list[str]]:
+    candidates: set[str] = set()
+    reasons: list[str] = []
+    try:
+        tokens = shlex.split(value)
+    except ValueError:
+        tokens = value.split()
+    for token in tokens:
+        if not token or token.startswith(("-", "http://", "https://")):
+            continue
+        has_root_var = bool(PLUGIN_ROOT_VAR_RE.search(token))
+        cleaned = PLUGIN_ROOT_VAR_RE.sub("", token).lstrip("/")
+        if not has_root_var and "/" not in token and not token.startswith("."):
+            continue
+        if not has_root_var and token.startswith("/"):
+            continue
+        if not cleaned:
+            continue
+        for base in base_dirs:
+            resolved = posixpath.normpath(posixpath.join(base, cleaned) if base else cleaned)
+            if resolved == ".." or resolved.startswith(("../", "/")):
+                reasons.append(f"manifest path reference escapes repository root: {token!r}")
+                continue
+            if resolved != ".":
+                candidates.add(resolved)
+    return candidates, reasons
+
+
+def _collect_manifest_referenced_paths(
+    repo_dir: Path,
+    commit: str,
+    subpath: str,
+) -> tuple[set[str], list[str]]:
+    """Collect repo-relative paths named by sensitive `plugin.json` fields."""
+    referenced: set[str] = set()
+    reasons: list[str] = []
+    args = ["ls-tree", "-r", "-z", commit]
+    if subpath:
+        args.extend(["--", subpath])
+    proc = git(*args, cwd=repo_dir, text=False)
+    for mode, obj_type, path in _parse_ls_tree_z(proc.stdout):
+        if obj_type != "blob" or mode == "120000":
+            continue
+        if posixpath.basename(path).lower() != "plugin.json":
+            continue
+        try:
+            raw = _read_git_blob(repo_dir, commit, path)
+            manifest = _load_json_object_no_dupes(raw, path)
+        except (CatalogError, subprocess.CalledProcessError, UnicodeDecodeError, ValueError) as exc:
+            reasons.append(f"unreadable or invalid manifest {path} at {commit[:7]}: {exc}")
+            continue
+        manifest_dir = posixpath.dirname(path)
+        base_dirs = list(dict.fromkeys([subpath, manifest_dir]))
+        for key in sorted(MANIFEST_PATH_REF_KEYS):
+            if key not in manifest:
+                continue
+            for text in _iter_strings(manifest[key]):
+                cands, cand_reasons = _extract_candidate_paths(text, base_dirs)
+                referenced.update(cands)
+                reasons.extend(cand_reasons)
+    return referenced, reasons
 
 
 def evaluate_diff_entries(
@@ -572,15 +776,36 @@ def evaluate_diff_entries(
     new_sha: str,
     subpath: str,
     entries: list[DiffEntry],
+    *,
+    external_targets: set[str] | None = None,
+    manifest_ref_paths: set[str] | None = None,
 ) -> list[str]:
     """Return blocking reasons if any diff entry violates the auto-merge guard."""
     reasons: list[str] = []
     prefix = f"{subpath}/" if subpath else ""
+    ext_targets = external_targets or set()
+    ref_paths = manifest_ref_paths or set()
     for entry in entries:
         if entry.old_mode in SPECIAL_GIT_MODES or entry.new_mode in SPECIAL_GIT_MODES:
             reasons.append(
                 f"special git mode ({entry.old_mode}->{entry.new_mode}) in {entry.path}"
             )
+            continue
+
+        matched_ext = next(
+            (t for t in sorted(ext_targets) if _is_within_subpath(entry.path, t)),
+            None,
+        )
+        if matched_ext is not None:
+            reasons.append(f"external symlink target {matched_ext!r} modified: {entry.path}")
+            continue
+
+        matched_ref = next(
+            (r for r in sorted(ref_paths) if _is_within_subpath(entry.path, r)),
+            None,
+        )
+        if matched_ref is not None:
+            reasons.append(f"manifest-referenced path {matched_ref!r} modified: {entry.path}")
             continue
 
         rel_path = entry.path
@@ -606,7 +831,7 @@ def evaluate_diff_entries(
         basename = parts[-1]
         lower_base = basename.lower()
         if lower_base in SENSITIVE_FILENAMES or lower_base.endswith(".mcp.json"):
-            reasons.append(f"sensitive MCP/hooks file touched: {entry.path}")
+            reasons.append(f"sensitive MCP/hooks/config file touched: {entry.path}")
             continue
 
         if lower_base == "plugin.json":
@@ -614,7 +839,20 @@ def evaluate_diff_entries(
             continue
 
         if lower_base == "skill.md":
-            reasons.extend(_check_skill_md_change(repo_dir, old_sha, new_sha, entry))
+            reasons.extend(
+                _check_markdown_frontmatter_change(
+                    repo_dir, old_sha, new_sha, entry, require_frontmatter=True
+                )
+            )
+            continue
+
+        parent_dirs_lower = {p.lower() for p in parts[:-1]}
+        if lower_base.endswith(".md") and (parent_dirs_lower & FRONTMATTER_SCAN_DIRS):
+            reasons.extend(
+                _check_markdown_frontmatter_change(
+                    repo_dir, old_sha, new_sha, entry, require_frontmatter=False
+                )
+            )
     return reasons
 
 
@@ -624,14 +862,37 @@ def inspect_plugin_diff(
     new_sha: str,
     subpath: str,
 ) -> list[str]:
-    """Diff old_sha..new_sha (scoped to subpath) and fail closed on any error."""
+    """Diff old_sha..new_sha (scoped to subpath + external symlink/manifest targets)."""
     try:
+        external_targets: set[str] = set()
+        manifest_ref_paths: set[str] = set()
+        pre_reasons: list[str] = []
+        for commit in (old_sha, new_sha):
+            ext, ext_reasons = _collect_symlink_targets_and_check_ancestors(
+                repo_dir, commit, subpath
+            )
+            external_targets.update(ext)
+            pre_reasons.extend(ext_reasons)
+            refs, ref_reasons = _collect_manifest_referenced_paths(repo_dir, commit, subpath)
+            manifest_ref_paths.update(refs)
+            pre_reasons.extend(ref_reasons)
+
         args = ["diff", "--raw", "--no-renames", "-z", old_sha, new_sha]
         if subpath:
-            args.extend(["--", subpath])
+            pathspecs = sorted({subpath, *external_targets, *manifest_ref_paths})
+            args.extend(["--", *pathspecs])
         proc = git(*args, cwd=repo_dir, text=False)
         entries = parse_diff_raw_z(proc.stdout)
-        return evaluate_diff_entries(repo_dir, old_sha, new_sha, subpath, entries)
+        diff_reasons = evaluate_diff_entries(
+            repo_dir,
+            old_sha,
+            new_sha,
+            subpath,
+            entries,
+            external_targets=external_targets,
+            manifest_ref_paths=manifest_ref_paths,
+        )
+        return [*pre_reasons, *diff_reasons]
     except (CatalogError, subprocess.CalledProcessError, OSError, ValueError) as exc:
         return [f"diff guard failed closed: {exc}"]
 
@@ -804,6 +1065,12 @@ def format_summary(
                 f"keeping `{outcome.old_sha[:7]}` — ahead of latest tag "
                 f"`{outcome.resolved_ref}` (`{outcome.new_sha[:7]}`); no downgrade"
             )
+        elif outcome.status == "ahead-of-branch":
+            lines.append(
+                f"- **{s.name}** (`{s.repo}`, `branch:{outcome.resolved_ref}`): "
+                f"keeping `{outcome.old_sha[:7]}` — ahead of branch "
+                f"`{outcome.resolved_ref}` (`{outcome.new_sha[:7]}`); no downgrade"
+            )
         else:
             compare = f"https://github.com/{s.repo}/compare/{outcome.old_sha}...{outcome.new_sha}"
             tag_info = f"`{s.track}:{outcome.resolved_ref}`"
@@ -856,6 +1123,7 @@ def cmd_update(
     auto_merge_flag: Path | None,
     title_file: Path | None,
     skip_apm_crosscheck: bool,
+    base_sources_file: Path | None = None,
 ) -> int:
     sources = load_catalog_sources(sources_file)
     original_text = apm_file.read_text(encoding="utf-8")
@@ -904,9 +1172,7 @@ def cmd_update(
                 repo_dir = _ensure_repo_commits(
                     repo_cache, work_dir, source.repo, {entry.ref, resolved_sha}
                 )
-                is_downgrade = source.track == "tag" and is_ancestor_commit(
-                    repo_dir, resolved_sha, entry.ref
-                )
+                is_downgrade = is_ancestor_commit(repo_dir, resolved_sha, entry.ref)
                 if is_downgrade:
                     outcomes.append(
                         BumpOutcome(
@@ -914,17 +1180,16 @@ def cmd_update(
                             old_sha=entry.ref,
                             new_sha=resolved_sha,
                             resolved_ref=ref_label,
-                            status="ahead-of-tag",
+                            status="ahead-of-tag" if source.track == "tag" else "ahead-of-branch",
                         )
                     )
                     continue
                 extra_blocks: list[str] = []
-                if source.track == "tag" and not is_ancestor_commit(
-                    repo_dir, entry.ref, resolved_sha
-                ):
+                if not is_ancestor_commit(repo_dir, entry.ref, resolved_sha):
+                    kind = "diverged release or backport" if source.track == "tag" else "rewritten branch history"
                     extra_blocks.append(
-                        f"tag {ref_label} ({resolved_sha[:7]}) is not a descendant of "
-                        f"current pin {entry.ref[:7]} (diverged release or backport)"
+                        f"{source.track} {ref_label} ({resolved_sha[:7]}) is not a descendant of "
+                        f"current pin {entry.ref[:7]} ({kind})"
                     )
                 blocked = [
                     *extra_blocks,
@@ -966,7 +1231,11 @@ def cmd_update(
     bumped_count = sum(1 for o in outcomes if o.status == "bumped")
     auto_merge = bumped_count > 0 and not any_blocked and not any_error
     names = {s.name for s in sources}
-    title = classify_commit_title(names, names, bumped_count)
+    if base_sources_file is not None:
+        old_names = {s.name for s in load_catalog_sources(base_sources_file)}
+        title = classify_commit_title(old_names, names, bumped_count)
+    else:
+        title = "fix(catalog): bump pinned plugins" if bumped_count > 0 else ""
 
     crosscheck = None if (skip_apm_crosscheck or any_error) else run_apm_crosscheck(updated_text)
     if summary_path:
@@ -1000,6 +1269,7 @@ def main() -> int:
     update.add_argument("--summary", type=Path)
     update.add_argument("--auto-merge-flag", type=Path)
     update.add_argument("--title-file", type=Path)
+    update.add_argument("--base-sources", type=Path)
     update.add_argument("--skip-apm-crosscheck", action="store_true")
 
     args = parser.parse_args()
@@ -1015,6 +1285,7 @@ def main() -> int:
             auto_merge_flag=args.auto_merge_flag,
             title_file=args.title_file,
             skip_apm_crosscheck=args.skip_apm_crosscheck,
+            base_sources_file=args.base_sources,
         )
     except (CatalogError, subprocess.CalledProcessError) as exc:
         detail = getattr(exc, "stderr", None)

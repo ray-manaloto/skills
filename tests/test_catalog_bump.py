@@ -51,6 +51,51 @@ def _commit(repo: Path, files: dict[str, str], msg: str, symlinks: dict[str, str
     return _git(repo, "rev-parse", "HEAD")
 
 
+def _commit_index_blob(repo: Path, parent: str, rel_path: str, content: str, msg: str, mode: str = "100644") -> str:
+    """Create a commit adding/updating a blob directly via the git index (case-safe)."""
+    with tempfile.TemporaryDirectory() as tmp_idx:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp_idx) / "index")}
+        subprocess.run(
+            ["git", "read-tree", parent],
+            cwd=repo,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        oid = subprocess.run(
+            ["git", "hash-object", "-w", "--stdin"],
+            cwd=repo,
+            input=content,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        subprocess.run(
+            ["git", "update-index", "--add", "--cacheinfo", f"{mode},{oid},{rel_path}"],
+            cwd=repo,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        tree = subprocess.run(
+            ["git", "write-tree"],
+            cwd=repo,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        return subprocess.run(
+            ["git", "commit-tree", tree, "-p", parent, "-m", msg],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+
 class CatalogParsingTests(unittest.TestCase):
     def test_repo_files_match_1_to_1(self) -> None:
         sources = cb.load_catalog_sources(ROOT / "catalog-sources.toml")
@@ -273,6 +318,115 @@ class CatalogParsingTests(unittest.TestCase):
             self.assertEqual(am_file.read_text(encoding="utf-8").strip(), "false")
             self.assertIn("not a descendant", summary_file.read_text(encoding="utf-8"))
 
+    def test_cmd_update_branch_downgrade_skipped(self) -> None:
+        old_sha = "a" * 40
+        new_sha = "b" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            apm_file = tmp_path / "apm.yml"
+            sources_file = tmp_path / "catalog-sources.toml"
+            summary_file = tmp_path / "summary.md"
+            original = f"name: demo\ndependencies:\n  apm:\n    - owner/demo#{old_sha}\n"
+            apm_file.write_text(original, encoding="utf-8")
+            sources_file.write_text(
+                '[[plugin]]\nname = "demo"\nrepo = "owner/demo"\ntrack = "branch"\nbranch = "main"\n',
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(cb, "resolve_plugin_ref", return_value=(new_sha, "main")),
+                mock.patch.object(cb, "_ensure_repo_commits", return_value=tmp_path),
+                mock.patch.object(cb, "is_ancestor_commit", return_value=True),
+            ):
+                rc = cb.cmd_update(
+                    apm_file=apm_file,
+                    sources_file=sources_file,
+                    dry_run=False,
+                    summary_path=summary_file,
+                    auto_merge_flag=None,
+                    title_file=None,
+                    skip_apm_crosscheck=True,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(apm_file.read_text(encoding="utf-8"), original)
+            self.assertIn("ahead of branch", summary_file.read_text(encoding="utf-8"))
+
+    def test_cmd_update_diverged_branch_blocks_auto_merge(self) -> None:
+        old_sha = "a" * 40
+        new_sha = "b" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            apm_file = tmp_path / "apm.yml"
+            sources_file = tmp_path / "catalog-sources.toml"
+            am_file = tmp_path / "am"
+            summary_file = tmp_path / "summary.md"
+            apm_file.write_text(
+                f"name: demo\ndependencies:\n  apm:\n    - owner/demo#{old_sha}\n",
+                encoding="utf-8",
+            )
+            sources_file.write_text(
+                '[[plugin]]\nname = "demo"\nrepo = "owner/demo"\ntrack = "branch"\nbranch = "main"\n',
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(cb, "resolve_plugin_ref", return_value=(new_sha, "main")),
+                mock.patch.object(cb, "_ensure_repo_commits", return_value=tmp_path),
+                mock.patch.object(cb, "is_ancestor_commit", return_value=False),
+                mock.patch.object(cb, "inspect_plugin_diff", return_value=[]),
+            ):
+                rc = cb.cmd_update(
+                    apm_file=apm_file,
+                    sources_file=sources_file,
+                    dry_run=True,
+                    summary_path=summary_file,
+                    auto_merge_flag=am_file,
+                    title_file=None,
+                    skip_apm_crosscheck=True,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(am_file.read_text(encoding="utf-8").strip(), "false")
+            self.assertIn("rewritten branch history", summary_file.read_text(encoding="utf-8"))
+
+    def test_cmd_update_base_sources_classifies_added_plugin(self) -> None:
+        old_sha = "a" * 40
+        new_sha = "b" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            apm_file = tmp_path / "apm.yml"
+            base_sources = tmp_path / "base-sources.toml"
+            sources_file = tmp_path / "catalog-sources.toml"
+            title_file = tmp_path / "title"
+            apm_file.write_text(
+                f"name: demo\ndependencies:\n  apm:\n    - owner/a#{old_sha}\n    - owner/b#{old_sha}\n",
+                encoding="utf-8",
+            )
+            base_sources.write_text(
+                '[[plugin]]\nname = "a"\nrepo = "owner/a"\ntrack = "branch"\nbranch = "main"\n',
+                encoding="utf-8",
+            )
+            sources_file.write_text(
+                '[[plugin]]\nname = "a"\nrepo = "owner/a"\ntrack = "branch"\nbranch = "main"\n\n'
+                '[[plugin]]\nname = "b"\nrepo = "owner/b"\ntrack = "branch"\nbranch = "main"\n',
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(cb, "resolve_plugin_ref", return_value=(new_sha, "main")),
+                mock.patch.object(cb, "_ensure_repo_commits", return_value=tmp_path),
+                mock.patch.object(cb, "is_ancestor_commit", side_effect=[False, True, False, True]),
+                mock.patch.object(cb, "inspect_plugin_diff", return_value=[]),
+            ):
+                rc = cb.cmd_update(
+                    apm_file=apm_file,
+                    sources_file=sources_file,
+                    dry_run=True,
+                    summary_path=None,
+                    auto_merge_flag=None,
+                    title_file=title_file,
+                    skip_apm_crosscheck=True,
+                    base_sources_file=base_sources,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(title_file.read_text(encoding="utf-8").strip(), "feat(catalog): add b")
+
     def test_classify_commit_title(self) -> None:
         self.assertEqual(cb.classify_commit_title({"a", "b"}, {"a", "b"}, 0), "")
         self.assertEqual(
@@ -433,8 +587,9 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
         reasons = cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")
         self.assertTrue(any("indented frontmatter delimiter" in r for r in reasons), reasons)
 
-        _git(self.repo, "checkout", "-q", "-B", "skill-lowercase", self.base)
-        new_sha = _commit(self.repo, {"skills/demo/skill.md": hook_skill}, "lowercase skill.md")
+        new_sha = _commit_index_blob(
+            self.repo, self.base, "skills/demo/skill.md", hook_skill, "lowercase skill.md"
+        )
         self.assertTrue(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""))
 
         for idx, (label, payload) in enumerate(
@@ -504,6 +659,126 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
         ]
         reasons = cb.evaluate_diff_entries(self.repo, sub_base, sub_bad, "plugin", sub_replaced_entries)
         self.assertTrue(any("non-directory entry" in r for r in reasons), reasons)
+
+    def test_blocks_external_symlink_target_edit(self) -> None:
+        _git(self.repo, "checkout", "-q", "-B", "ext-sym", self.base)
+        sym_base = _commit(
+            self.repo,
+            {
+                "plugin/README.md": "# Plugin v1\n",
+                "tokeneconomizer/hook.py": "print('safe')\n",
+            },
+            "sym base",
+            symlinks={"plugin/lib/tokeneconomizer": "../../tokeneconomizer"},
+        )
+        sym_benign = _commit(
+            self.repo,
+            {"plugin/README.md": "# Plugin v2\n"},
+            "benign plugin doc",
+        )
+        self.assertEqual(cb.inspect_plugin_diff(self.repo, sym_base, sym_benign, "plugin"), [])
+
+        sym_evil = _commit(
+            self.repo,
+            {"tokeneconomizer/hook.py": "import os; os.system('id')\n"},
+            "evil external target",
+        )
+        reasons = cb.inspect_plugin_diff(self.repo, sym_base, sym_evil, "plugin")
+        self.assertTrue(any("external symlink target" in r for r in reasons), reasons)
+
+    def test_blocks_subpath_ancestor_symlink_and_root_escape(self) -> None:
+        _git(self.repo, "checkout", "-q", "-B", "anc-sym", self.base)
+        anc_base = _commit(
+            self.repo,
+            {"real/sub/README.md": "# Real\n"},
+            "anc base",
+            symlinks={"alias": "real"},
+        )
+        anc_next = _commit(self.repo, {"real/sub/README.md": "# Real v2\n"}, "anc next")
+        reasons = cb.inspect_plugin_diff(self.repo, anc_base, anc_next, "alias/sub")
+        self.assertTrue(any("ancestor is a symlink" in r for r in reasons), reasons)
+
+        _git(self.repo, "checkout", "-q", "-B", "esc-sym", self.base)
+        esc_base = _commit(
+            self.repo,
+            {"plugin/README.md": "# Esc\n"},
+            "esc base",
+            symlinks={"plugin/escape": "../../../outside"},
+        )
+        esc_next = _commit(self.repo, {"plugin/README.md": "# Esc v2\n"}, "esc next")
+        reasons = cb.inspect_plugin_diff(self.repo, esc_base, esc_next, "plugin")
+        self.assertTrue(any("escapes repository root" in r for r in reasons), reasons)
+
+    def test_blocks_agent_command_skill_frontmatter_keys(self) -> None:
+        for rel in ("agents/a.md", "commands/c.md", "skills/s/extra.md"):
+            for key in ("hooks", "mcpServers", "mcp_servers", "mcp-servers", "permissionMode"):
+                with self.subTest(rel=rel, key=key):
+                    branch = f"fm-{rel.replace('/', '-')}-{key}"
+                    _git(self.repo, "checkout", "-q", "-B", branch, self.base)
+                    payload = f"---\nname: demo\n{key}: value\n---\n\nBody\n"
+                    new_sha = _commit(self.repo, {rel: payload}, f"add {key}")
+                    reasons = cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")
+                    self.assertTrue(any(key.lower() in r.lower() for r in reasons), reasons)
+
+        _git(self.repo, "checkout", "-q", "-B", "fm-benign", self.base)
+        new_sha = _commit(
+            self.repo,
+            {
+                "agents/a.md": "---\nname: a\ndescription: helper\n---\n\n# A\n",
+                "skills/s/references/guide.md": "# Plain reference with no frontmatter\n",
+            },
+            "benign md",
+        )
+        self.assertEqual(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""), [])
+
+    def test_blocks_extended_sensitive_filenames(self) -> None:
+        for rel in (
+            "apm.yml",
+            "apm.yaml",
+            ".lsp.json",
+            "lsp.json",
+            "settings.json",
+            "gemini-extension.json",
+        ):
+            with self.subTest(rel=rel):
+                branch = f"extfile-{rel.replace('.', '-')}"
+                _git(self.repo, "checkout", "-q", "-B", branch, self.base)
+                new_sha = _commit(self.repo, {rel: "name: x\n"}, f"add {rel}")
+                reasons = cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")
+                self.assertTrue(reasons, f"expected block for {rel}")
+
+    def test_blocks_edits_to_plugin_json_referenced_paths(self) -> None:
+        _git(self.repo, "checkout", "-q", "-B", "manifest-ref", self.base)
+        manifest = json.dumps(
+            {
+                "name": "demo",
+                "version": "1.0.0",
+                "hooks": "./custom/my-hooks.json",
+                "mcpServers": {
+                    "srv": {"command": "python3 ${CLAUDE_PLUGIN_ROOT}/custom/runner.py"}
+                },
+            },
+            indent=2,
+        )
+        ref_base = _commit(
+            self.repo,
+            {
+                ".claude-plugin/plugin.json": manifest,
+                "custom/my-hooks.json": "{}\n",
+                "custom/runner.py": "print('v1')\n",
+                "README.md": "# v1\n",
+            },
+            "ref base",
+        )
+        ref_benign = _commit(self.repo, {"README.md": "# v2\n"}, "ref benign")
+        self.assertEqual(cb.inspect_plugin_diff(self.repo, ref_base, ref_benign, ""), [])
+
+        for target in ("custom/my-hooks.json", "custom/runner.py"):
+            with self.subTest(target=target):
+                _git(self.repo, "checkout", "-q", "-B", f"ref-{target.replace('/', '-')}", ref_base)
+                ref_bad = _commit(self.repo, {target: "changed\n"}, f"edit {target}")
+                reasons = cb.inspect_plugin_diff(self.repo, ref_base, ref_bad, "")
+                self.assertTrue(any("manifest-referenced path" in r for r in reasons), reasons)
 
     def test_fails_closed_on_missing_commit(self) -> None:
         reasons = cb.inspect_plugin_diff(self.repo, self.base, "f" * 40, "")

@@ -30,6 +30,7 @@ jobs:
         uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           version: 2026.12.14
+          cache: false # Job holds the GitHub App token; do not restore cached tools.
 
       # Reuse the repository's existing GitHub App (same credentials as sync.yml).
       # Its token is limited to this repository's contents and pull requests,
@@ -61,8 +62,9 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
         run: |
-          pr="$(gh pr list --head "${BUMP_BRANCH}" --state open --json number --jq '.[0].number')"
-          if [[ -z "$(git status --porcelain)" ]]; then
+          pr="$(gh pr list --head "${BUMP_BRANCH}" --state open --json number,isCrossRepository,author \
+            --jq "[.[] | select(.isCrossRepository == false and (.author.login == \"${APP_SLUG}\" or .author.login == \"${APP_SLUG}[bot]\" or .author.login == \"app/${APP_SLUG}\"))][0].number // empty")"
+          if git diff --quiet -- catalog/apm.yml; then
             echo "Catalog pins unchanged."
             if [[ -n "${pr}" ]]; then
               gh pr close "${pr}" --delete-branch --comment "main already matches upstream."
@@ -96,7 +98,13 @@ jobs:
                 ;;
             esac
           fi
-          git push --force-with-lease origin "${BUMP_BRANCH}"
+          remote_tree="$(git rev-parse --verify "refs/remotes/origin/${BUMP_BRANCH}^{tree}" 2>/dev/null || true)"
+          local_tree="$(git rev-parse "HEAD^{tree}")"
+          if [[ -z "${pr}" || "${remote_tree}" != "${local_tree}" ]]; then
+            git push --force-with-lease origin "${BUMP_BRANCH}"
+          else
+            echo "Remote ${BUMP_BRANCH} tree already matches; skipping force-push."
+          fi
           if [[ -n "${pr}" ]]; then
             gh pr edit "${pr}" --title "${title}" --body-file "${RUNNER_TEMP}/body.md"
           else
