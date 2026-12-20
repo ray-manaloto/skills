@@ -226,6 +226,7 @@ def parse_apm_yml(text: str) -> list[ApmEntry]:
     lines = text.splitlines()
     in_deps = False
     deps_indent = -1
+    deps_child_indent: int | None = None
     in_apm = False
     apm_indent = -1
     item_indent: int | None = None
@@ -262,7 +263,9 @@ def parse_apm_yml(text: str) -> list[ApmEntry]:
             break
 
         if not in_apm:
-            if stripped == "apm:":
+            if deps_child_indent is None:
+                deps_child_indent = indent
+            if indent == deps_child_indent and stripped == "apm:":
                 in_apm = True
                 apm_indent = indent
             continue
@@ -476,6 +479,21 @@ def _read_git_blob(repo_dir: Path, commit: str, path: str) -> bytes:
     return proc.stdout
 
 
+def _load_json_object_no_dupes(raw: bytes, path: str) -> dict:
+    def reject_dupes(pairs: list[tuple[str, object]]) -> dict:
+        obj: dict = {}
+        for key, value in pairs:
+            if key in obj:
+                raise CatalogError(f"{path}: duplicate JSON key {key!r}")
+            obj[key] = value
+        return obj
+
+    parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=reject_dupes)
+    if not isinstance(parsed, dict):
+        raise CatalogError(f"{path}: manifest root is not a JSON object")
+    return parsed
+
+
 def _check_manifest_change(
     repo_dir: Path,
     old_sha: str,
@@ -484,10 +502,7 @@ def _check_manifest_change(
 ) -> list[str]:
     def load_manifest(commit: str) -> dict:
         raw = _read_git_blob(repo_dir, commit, entry.path)
-        parsed = json.loads(raw.decode("utf-8"))
-        if not isinstance(parsed, dict):
-            raise CatalogError(f"{entry.path}: manifest root is not a JSON object")
-        return parsed
+        return _load_json_object_no_dupes(raw, entry.path)
 
     try:
         old_obj = {} if entry.status == "A" else load_manifest(old_sha)
@@ -503,12 +518,16 @@ def _check_manifest_change(
 
 
 def _frontmatter_has_hooks(text: str, path: str) -> str | None:
-    lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
+    # Split only on ASCII line endings so Unicode separators (\u2028, \u2029,
+    # \x85) cannot create phantom delimiter or key boundaries.
+    lines = [line.removesuffix("\r") for line in text.split("\n")]
+    if not lines or lines[0].rstrip(" \t") != "---":
         return f"{path}: missing YAML frontmatter"
     for line in lines[1:]:
-        if line.strip() == "---":
+        if line.rstrip(" \t") in ("---", "..."):
             return None
+        if line.strip() in ("---", "..."):
+            return f"{path}: ambiguous indented frontmatter delimiter"
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         if HOOKS_KEY_RE.match(line):
@@ -565,6 +584,10 @@ def evaluate_diff_entries(
                 continue
             rel_path = rel_path[len(prefix) :]
 
+        if entry.new_mode == "100755":
+            reasons.append(f"executable file mode (100755) touched: {entry.path}")
+            continue
+
         parts = rel_path.split("/")
         lowered_parts = {p.lower() for p in parts}
         hit_dirs = sorted(lowered_parts & SENSITIVE_DIRS)
@@ -582,7 +605,7 @@ def evaluate_diff_entries(
             reasons.extend(_check_manifest_change(repo_dir, old_sha, new_sha, entry))
             continue
 
-        if basename == "SKILL.md":
+        if lower_base == "skill.md":
             reasons.extend(_check_skill_md_change(repo_dir, old_sha, new_sha, entry))
     return reasons
 
@@ -624,34 +647,43 @@ def run_apm_crosscheck(apm_text: str) -> str:
                 shutil.copytree(src, proj / subdir)
 
         env = {
-            **os.environ,
-            "HOME": str(tmp_home),
-            "XDG_CONFIG_HOME": str(tmp_home / ".config"),
-            "CLAUDE_CONFIG_DIR": str(tmp_home / ".claude"),
-            "NO_COLOR": "1",
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"GH_TOKEN", "GITHUB_TOKEN"}
         }
-        lock_proc = subprocess.run(
-            [apm_bin, "lock"],
-            cwd=proj,
-            env=env,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=300,
+        env.update(
+            {
+                "HOME": str(tmp_home),
+                "XDG_CONFIG_HOME": str(tmp_home / ".config"),
+                "CLAUDE_CONFIG_DIR": str(tmp_home / ".claude"),
+                "NO_COLOR": "1",
+            }
         )
-        if lock_proc.returncode != 0:
-            detail = (lock_proc.stderr or lock_proc.stdout).strip()[:1000]
-            return f"`apm lock` exited {lock_proc.returncode}:\n\n```\n{detail}\n```"
+        try:
+            lock_proc = subprocess.run(
+                [apm_bin, "lock"],
+                cwd=proj,
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            if lock_proc.returncode != 0:
+                detail = (lock_proc.stderr or lock_proc.stdout).strip()[:1000]
+                return f"`apm lock` exited {lock_proc.returncode}:\n\n```\n{detail}\n```"
 
-        outdated_proc = subprocess.run(
-            [apm_bin, "outdated", "--format", "json"],
-            cwd=proj,
-            env=env,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
+            outdated_proc = subprocess.run(
+                [apm_bin, "outdated", "--format", "json"],
+                cwd=proj,
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            return f"cross-check failed (informational only): {exc}"
         output = (outdated_proc.stdout or outdated_proc.stderr).strip()
         if len(output) > 4000:
             output = output[:4000] + "\n... (truncated)"
@@ -782,7 +814,10 @@ def cmd_update(
                 repo_dir = _ensure_repo_commits(
                     repo_cache, work_dir, source.repo, {entry.ref, resolved_sha}
                 )
-                if source.track == "tag" and is_ancestor_commit(repo_dir, resolved_sha, entry.ref):
+                is_downgrade = source.track == "tag" and is_ancestor_commit(
+                    repo_dir, resolved_sha, entry.ref
+                )
+                if is_downgrade:
                     outcomes.append(
                         BumpOutcome(
                             source=source,
@@ -793,9 +828,32 @@ def cmd_update(
                         )
                     )
                     continue
-                blocked = inspect_plugin_diff(repo_dir, entry.ref, resolved_sha, source.path)
+                extra_blocks: list[str] = []
+                if source.track == "tag" and not is_ancestor_commit(
+                    repo_dir, entry.ref, resolved_sha
+                ):
+                    extra_blocks.append(
+                        f"tag {ref_label} ({resolved_sha[:7]}) is not a descendant of "
+                        f"current pin {entry.ref[:7]} (diverged release or backport)"
+                    )
+                blocked = [
+                    *extra_blocks,
+                    *inspect_plugin_diff(repo_dir, entry.ref, resolved_sha, source.path),
+                ]
             except (CatalogError, subprocess.CalledProcessError, OSError, ValueError) as exc:
-                blocked = [f"failed to fetch or inspect upstream diff: {exc}"]
+                any_error = True
+                any_blocked = True
+                outcomes.append(
+                    BumpOutcome(
+                        source=source,
+                        old_sha=entry.ref,
+                        new_sha=entry.ref,
+                        resolved_ref=ref_label,
+                        status="unchanged",
+                        error=f"failed to fetch or verify upstream commits: {exc}",
+                    )
+                )
+                continue
 
             if blocked:
                 any_blocked = True

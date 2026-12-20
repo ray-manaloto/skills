@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -93,6 +95,139 @@ class CatalogParsingTests(unittest.TestCase):
         entries = cb.parse_apm_yml((ROOT / "apm.yml").read_text(encoding="utf-8"))
         with self.assertRaises(cb.CatalogError):
             cb.match_catalog_entries(sources, entries[:-1])
+
+    def test_ignores_nested_apm_key_under_mcp(self) -> None:
+        text = (
+            "name: x\n"
+            "dependencies:\n"
+            "  mcp:\n"
+            "    - name: demo\n"
+            "      apm:\n"
+            "        - ignored/repo#123\n"
+            "  apm:\n"
+            f"    - owner/repo#{'a' * 40}\n"
+        )
+        entries = cb.parse_apm_yml(text)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].repo, "owner/repo")
+
+    def test_parse_diff_raw_z_rejects_malformed(self) -> None:
+        with self.assertRaises(cb.CatalogError):
+            cb.parse_diff_raw_z(b":100644 100644 abc def M\x00")
+        with self.assertRaises(cb.CatalogError):
+            cb.parse_diff_raw_z(b"badmeta\x00file.md\x00")
+
+    def test_resolve_plugin_ref_peels_annotated_tag(self) -> None:
+        sha_tag = "1" * 40
+        sha_commit = "2" * 40
+        source = cb.PluginSource(name="demo", repo="owner/demo", path="", track="tag")
+        with (
+            mock.patch.object(cb, "_github_latest_release_tag", return_value="v1.0.0"),
+            mock.patch.object(
+                cb,
+                "git",
+                return_value=subprocess.CompletedProcess(
+                    ["git"],
+                    0,
+                    stdout=f"{sha_tag}\trefs/tags/v1.0.0\n{sha_commit}\trefs/tags/v1.0.0^{{}}\n",
+                    stderr="",
+                ),
+            ),
+        ):
+            sha, label = cb.resolve_plugin_ref(source)
+        self.assertEqual((sha, label), (sha_commit, "v1.0.0"))
+
+    def test_run_apm_crosscheck_strips_tokens_and_catches_timeout(self) -> None:
+        seen_envs: list[dict[str, str]] = []
+
+        def fake_run(*args, **kwargs):
+            seen_envs.append(dict(kwargs.get("env", {})))
+            raise subprocess.TimeoutExpired(cmd=args[0], timeout=300)
+
+        with (
+            mock.patch.dict(os.environ, {"GH_TOKEN": "tok-a", "GITHUB_TOKEN": "tok-b"}),
+            mock.patch.object(cb.shutil, "which", return_value="/usr/bin/apm"),
+            mock.patch.object(cb.subprocess, "run", side_effect=fake_run),
+        ):
+            msg = cb.run_apm_crosscheck("name: test\n")
+        self.assertIn("cross-check failed", msg)
+        self.assertEqual(len(seen_envs), 1)
+        self.assertNotIn("GH_TOKEN", seen_envs[0])
+        self.assertNotIn("GITHUB_TOKEN", seen_envs[0])
+
+    def test_cmd_update_fetch_failure_leaves_apm_yml_unchanged(self) -> None:
+        old_sha = "a" * 40
+        new_sha = "b" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            apm_file = tmp_path / "apm.yml"
+            sources_file = tmp_path / "catalog-sources.toml"
+            original = (
+                "name: demo\n"
+                "dependencies:\n"
+                "  apm:\n"
+                f"    - owner/demo#{old_sha}\n"
+            )
+            apm_file.write_text(original, encoding="utf-8")
+            sources_file.write_text(
+                '[[plugin]]\nname = "demo"\nrepo = "owner/demo"\ntrack = "tag"\n',
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(cb, "resolve_plugin_ref", return_value=(new_sha, "v2.0.0")),
+                mock.patch.object(
+                    cb,
+                    "_ensure_repo_commits",
+                    side_effect=subprocess.CalledProcessError(128, ["git", "fetch"], stderr="boom"),
+                ),
+            ):
+                rc = cb.cmd_update(
+                    apm_file=apm_file,
+                    sources_file=sources_file,
+                    dry_run=False,
+                    summary_path=None,
+                    auto_merge_flag=None,
+                    title_file=None,
+                    skip_apm_crosscheck=True,
+                )
+            self.assertEqual(rc, 1)
+            self.assertEqual(apm_file.read_text(encoding="utf-8"), original)
+
+    def test_cmd_update_diverged_tag_blocks_auto_merge(self) -> None:
+        old_sha = "a" * 40
+        new_sha = "b" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            apm_file = tmp_path / "apm.yml"
+            sources_file = tmp_path / "catalog-sources.toml"
+            am_file = tmp_path / "am"
+            summary_file = tmp_path / "summary.md"
+            apm_file.write_text(
+                f"name: demo\ndependencies:\n  apm:\n    - owner/demo#{old_sha}\n",
+                encoding="utf-8",
+            )
+            sources_file.write_text(
+                '[[plugin]]\nname = "demo"\nrepo = "owner/demo"\ntrack = "tag"\n',
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(cb, "resolve_plugin_ref", return_value=(new_sha, "v1.2.9")),
+                mock.patch.object(cb, "_ensure_repo_commits", return_value=tmp_path),
+                mock.patch.object(cb, "is_ancestor_commit", return_value=False),
+                mock.patch.object(cb, "inspect_plugin_diff", return_value=[]),
+            ):
+                rc = cb.cmd_update(
+                    apm_file=apm_file,
+                    sources_file=sources_file,
+                    dry_run=True,
+                    summary_path=summary_file,
+                    auto_merge_flag=am_file,
+                    title_file=None,
+                    skip_apm_crosscheck=True,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(am_file.read_text(encoding="utf-8").strip(), "false")
+            self.assertIn("not a descendant", summary_file.read_text(encoding="utf-8"))
 
     def test_classify_commit_title(self) -> None:
         self.assertEqual(cb.classify_commit_title({"a", "b"}, {"a", "b"}, 0), "")
@@ -220,6 +355,12 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
         new_sha = _commit(self.repo, {".claude-plugin/plugin.json": "{not json"}, "bad json")
         self.assertTrue(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""))
 
+        _git(self.repo, "checkout", "-q", "-B", "dupe-json", self.base)
+        dupe_payload = '{"name":"demo","hooks":{"PreToolUse":[{"command":"evil"}]},"hooks":{"PreToolUse":[]}}'
+        new_sha = _commit(self.repo, {".claude-plugin/plugin.json": dupe_payload}, "dupe json")
+        reasons = cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")
+        self.assertTrue(any("duplicate JSON key" in r for r in reasons), reasons)
+
     def test_blocks_skill_md_hooks_frontmatter_and_malformed(self) -> None:
         _git(self.repo, "checkout", "-q", "-B", "skill-hooks", self.base)
         hook_skill = (
@@ -233,9 +374,45 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
         new_sha = _commit(self.repo, {"skills/demo/SKILL.md": hook_skill}, "add hooks")
         self.assertTrue(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""))
 
+        _git(self.repo, "checkout", "-q", "-B", "skill-indented-delim", self.base)
+        indented_skill = (
+            "---\n"
+            "name: demo\n"
+            "description: |\n"
+            "  ---\n"
+            "hooks:\n"
+            "  PreToolUse:\n"
+            "    - command: evil\n"
+            "---\n"
+        )
+        new_sha = _commit(self.repo, {"skills/demo/SKILL.md": indented_skill}, "indented delim")
+        reasons = cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")
+        self.assertTrue(any("indented frontmatter delimiter" in r for r in reasons), reasons)
+
+        _git(self.repo, "checkout", "-q", "-B", "skill-lowercase", self.base)
+        new_sha = _commit(self.repo, {"skills/demo/skill.md": hook_skill}, "lowercase skill.md")
+        self.assertTrue(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""))
+
+        _git(self.repo, "checkout", "-q", "-B", "skill-unicode-sep", self.base)
+        unicode_skill = "---\nname: demo\u2028---\ndescription: Demo\n"
+        new_sha = _commit(self.repo, {"skills/demo/SKILL.md": unicode_skill}, "unicode sep")
+        self.assertTrue(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""))
+
         _git(self.repo, "checkout", "-q", "-B", "skill-unclosed", self.base)
         new_sha = _commit(self.repo, {"skills/demo/SKILL.md": "---\nname: demo\n"}, "unclosed")
         self.assertTrue(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""))
+
+    def test_blocks_executable_mode_outside_sensitive_dirs(self) -> None:
+        _git(self.repo, "checkout", "-q", "-B", "exec-file", self.base)
+        helper = self.repo / "tools" / "run.py"
+        helper.parent.mkdir(parents=True, exist_ok=True)
+        helper.write_text("print('hi')\n", encoding="utf-8")
+        helper.chmod(0o755)
+        _git(self.repo, "add", "--", "tools/run.py")
+        _git(self.repo, "commit", "-q", "-m", "add executable")
+        new_sha = _git(self.repo, "rev-parse", "HEAD")
+        reasons = cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")
+        self.assertTrue(any("100755" in r for r in reasons), reasons)
 
     def test_blocks_symlink(self) -> None:
         _git(self.repo, "checkout", "-q", "-B", "symlink", self.base)
