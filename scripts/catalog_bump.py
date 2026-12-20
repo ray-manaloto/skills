@@ -652,16 +652,21 @@ def _crosscheck_manifest_text(apm_text: str) -> str:
         if not buf:
             return False
         first = buf[0].strip()[2:].strip()
-        if first.startswith(("./", "../")):
-            return True
         kv = re.match(r"^([A-Za-z_][\w-]*):(.*)$", first)
         if not kv:
-            return False
-        key = kv.group(1)
-        val = _strip_yaml_scalar(kv.group(2))
-        if key == "git" and val == "parent":
+            scalar = _strip_yaml_scalar(first)
+            return scalar.startswith(("./", "../"))
+        fields: dict[str, str] = {kv.group(1): _strip_yaml_scalar(kv.group(2))}
+        for extra_line in buf[1:]:
+            extra = extra_line.strip()
+            if not extra or extra.startswith("#"):
+                continue
+            extra_kv = re.match(r"^([A-Za-z_][\w-]*):(.*)$", extra)
+            if extra_kv:
+                fields[extra_kv.group(1)] = _strip_yaml_scalar(extra_kv.group(2))
+        if fields.get("git") == "parent":
             return True
-        return key == "path" and val.startswith(("./", "../"))
+        return "git" not in fields and fields.get("path", "").startswith(("./", "../"))
 
     def flush_item() -> None:
         nonlocal item_buf

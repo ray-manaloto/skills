@@ -69,6 +69,25 @@ class CatalogParsingTests(unittest.TestCase):
         self.assertIn("openai/codex-plugin-cc", stripped)
         self.assertIn("OPENCODE_BROWSER_AUTO_UPDATE", stripped)
 
+        reordered = (
+            "name: demo\n"
+            "dependencies:\n"
+            "  apm:\n"
+            "    - path: skills/codeql\n"
+            "      git: parent\n"
+            "    - targets: [claude]\n"
+            "      path: ../plugins/fleet-agents\n"
+            "    - './local-skill'\n"
+            "    - \"../sibling-skill\"\n"
+            f"    - owner/remote#{'a' * 40}\n"
+        )
+        reordered_out = cb._crosscheck_manifest_text(reordered)
+        self.assertNotIn("skills/codeql", reordered_out)
+        self.assertNotIn("plugins/fleet-agents", reordered_out)
+        self.assertNotIn("local-skill", reordered_out)
+        self.assertNotIn("sibling-skill", reordered_out)
+        self.assertIn("owner/remote#", reordered_out)
+
     def test_rewrite_preserves_formatting_and_targets(self) -> None:
         original = (ROOT / "catalog" / "apm.yml").read_text(encoding="utf-8")
         entries = cb.parse_apm_yml(original)
