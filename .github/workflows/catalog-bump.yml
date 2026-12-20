@@ -63,8 +63,43 @@ jobs:
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
           REPO_FULL_NAME: ${{ github.repository }}
         run: |
-          pr="$(gh pr list --head "${BUMP_BRANCH}" --state open --limit 100 --json number,isCrossRepository,author \
-            --jq "[.[] | select(.isCrossRepository == false and .author.is_bot == true and (.author.login == \"app/${APP_SLUG}\" or .author.login == \"${APP_SLUG}[bot]\"))][0].number // empty")"
+          open_prs_json="$(gh pr list --head "${BUMP_BRANCH}" --state open --limit 100 --json number,isCrossRepository,author)"
+          pr_info="$(printf '%s' "${open_prs_json}" | python3 -c '
+          import json, sys
+          slug = sys.argv[1]
+          bot_logins = {f"app/{slug}", f"{slug}[bot]"}
+          same_repo = [p for p in json.load(sys.stdin) if p.get("isCrossRepository") is False]
+          foreign = [
+              p for p in same_repo
+              if not ((p.get("author") or {}).get("is_bot") is True and (p.get("author") or {}).get("login") in bot_logins)
+          ]
+          if foreign:
+              nums = ", ".join(str(p.get("number")) for p in foreign)
+              print(f"FOREIGN:{nums}")
+          elif same_repo:
+              num = same_repo[0].get("number")
+              print(f"BOT:{num}")
+          else:
+              print("NONE")
+          ' "${APP_SLUG}")"
+          case "${pr_info}" in
+            FOREIGN:*)
+              echo "Refusing to touch ${BUMP_BRANCH}: non-bot open PR(s) exist (${pr_info#FOREIGN:})." >&2
+              exit 1
+              ;;
+            BOT:*) pr="${pr_info#BOT:}" ;;
+            NONE) pr="" ;;
+            *)
+              echo "Unexpected PR classification: ${pr_info}" >&2
+              exit 1
+              ;;
+          esac
+
+          if git diff --quiet -- catalog/apm.yml && [[ -z "${pr}" ]]; then
+            echo "Catalog pins unchanged."
+            exit 0
+          fi
+
           gh auth setup-git
           bot_id="$(gh api "/users/${APP_SLUG}%5Bbot%5D" --jq .id)"
           bot_name="${APP_SLUG}[bot]"
@@ -115,14 +150,18 @@ jobs:
 
           if git diff --quiet -- catalog/apm.yml; then
             echo "Catalog pins unchanged."
-            if [[ -n "${pr}" ]]; then
-              git fetch origin "refs/heads/${BUMP_BRANCH}:refs/remotes/origin/${BUMP_BRANCH}"
-              remote_oid="$(git rev-parse "refs/remotes/origin/${BUMP_BRANCH}")"
-              if ! verify_bot_owned_tip "${remote_oid}"; then
-                echo "Refusing to close ${BUMP_BRANCH} PR #${pr}: branch tip contains non-bot or multi-commit changes." >&2
-                exit 1
-              fi
-              gh pr close "${pr}" --delete-branch --comment "main already matches upstream."
+            git fetch origin "refs/heads/${BUMP_BRANCH}:refs/remotes/origin/${BUMP_BRANCH}"
+            remote_oid="$(git rev-parse "refs/remotes/origin/${BUMP_BRANCH}")"
+            if ! verify_bot_owned_tip "${remote_oid}"; then
+              echo "Refusing to close ${BUMP_BRANCH} PR #${pr}: branch tip contains non-bot or multi-commit changes." >&2
+              exit 1
+            fi
+            git push --force-with-lease="refs/heads/${BUMP_BRANCH}:${remote_oid}" origin ":refs/heads/${BUMP_BRANCH}"
+            pr_state="$(gh pr view "${pr}" --json state --jq .state)"
+            if [[ "${pr_state}" == "OPEN" ]]; then
+              gh pr close "${pr}" --comment "main already matches upstream."
+            else
+              gh pr comment "${pr}" --body "main already matches upstream."
             fi
             exit 0
           fi
@@ -171,12 +210,14 @@ jobs:
                 ;;
             esac
           fi
+          expected_head="$(git rev-parse HEAD)"
           if [[ "${has_remote}" == "true" ]]; then
             remote_tree="$(git rev-parse --verify "refs/remotes/origin/${BUMP_BRANCH}^{tree}")"
             local_tree="$(git rev-parse "HEAD^{tree}")"
             if [[ "${remote_tree}" != "${local_tree}" ]]; then
               git push --force-with-lease="refs/heads/${BUMP_BRANCH}:${remote_oid}" origin "${BUMP_BRANCH}"
             else
+              expected_head="${remote_oid}"
               echo "Remote ${BUMP_BRANCH} tree already matches; skipping force-push."
             fi
           else
@@ -191,5 +232,5 @@ jobs:
           # Only changes that pass the fail-closed diff guard merge automatically.
           if [[ "${auto_merge}" == "true" ]]; then
             merge_target="${pr:-${BUMP_BRANCH}}"
-            gh pr merge "${merge_target}" --auto --squash
+            gh pr merge "${merge_target}" --auto --squash --match-head-commit "${expected_head}"
           fi

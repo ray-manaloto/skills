@@ -515,14 +515,23 @@ class CatalogParsingTests(unittest.TestCase):
         self.assertIn("git ls-remote --heads origin", step_script)
         self.assertIn("verify_bot_owned_tip", step_script)
 
-        cases = (
-            ("fresh_branch", False, "", "ok", False),
-            ("unowned_human_branch", True, "", "refuse", False),
-            ("orphan_bot_branch_recovery", True, "", "recover", False),
-            ("open_pr_with_maintainer_commit", True, "7", "refuse_pr", False),
-            ("unchanged_open_pr_with_maintainer_commit", True, "7", "refuse_close", True),
+        bot_pr = json.dumps(
+            [{"number": 7, "isCrossRepository": False, "author": {"is_bot": True, "login": "sync-app[bot]"}}]
         )
-        for name, existing_remote, pr_num, expect, clean_manifest in cases:
+        human_pr = json.dumps(
+            [{"number": 9, "isCrossRepository": False, "author": {"is_bot": False, "login": "maintainer"}}]
+        )
+        cases = (
+            ("fresh_branch", False, "[]", "ok", False, "false"),
+            ("fresh_branch_auto_merge", False, "[]", "ok_auto", False, "true"),
+            ("unowned_human_branch", True, "[]", "refuse", False, "false"),
+            ("human_open_pr_refused", True, human_pr, "refuse_human_pr", False, "false"),
+            ("orphan_bot_branch_recovery", True, "[]", "recover", False, "false"),
+            ("open_pr_with_maintainer_commit", True, bot_pr, "refuse_pr", False, "false"),
+            ("unchanged_open_pr_with_maintainer_commit", True, bot_pr, "refuse_close", True, "false"),
+            ("unchanged_bot_pr_closes_with_lease", True, bot_pr, "close_ok", True, "false"),
+        )
+        for name, existing_remote, pr_json, expect, clean_manifest, auto_merge_val in cases:
             with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 origin = tmp_path / "origin.git"
@@ -544,7 +553,7 @@ class CatalogParsingTests(unittest.TestCase):
                 compare_payload = json.dumps({"ahead_by": 0, "commits": []})
                 if existing_remote:
                     _git(work, "checkout", "-q", "-b", "catalog/bump")
-                    if expect == "recover":
+                    if expect in ("recover", "close_ok"):
                         (work / "catalog" / "apm.yml").write_text("v1.5\n", encoding="utf-8")
                         _git(work, "add", "--", "catalog/apm.yml")
                         _git(work, "commit", "-q", "-m", "bot bump")
@@ -614,9 +623,10 @@ class CatalogParsingTests(unittest.TestCase):
                     # Dirty catalog/apm.yml to simulate cmd_update bumping a pin.
                     (work / "catalog" / "apm.yml").write_text("v2\n", encoding="utf-8")
                 (runner_tmp / "title").write_text("fix(catalog): bump pinned plugins\n", encoding="utf-8")
-                (runner_tmp / "auto-merge").write_text("false\n", encoding="utf-8")
+                (runner_tmp / "auto-merge").write_text(f"{auto_merge_val}\n", encoding="utf-8")
                 (runner_tmp / "summary.md").write_text("summary\n", encoding="utf-8")
                 (runner_tmp / "compare.json").write_text(compare_payload, encoding="utf-8")
+                (runner_tmp / "prs.json").write_text(pr_json, encoding="utf-8")
 
                 gh_stub = bin_dir / "gh"
                 gh_log = tmp_path / "gh.log"
@@ -624,11 +634,15 @@ class CatalogParsingTests(unittest.TestCase):
                     "#!/usr/bin/env bash\n"
                     f"echo \"$*\" >> '{gh_log}'\n"
                     "case \"$1 $2\" in\n"
-                    f"  'pr list') echo '{pr_num}' ;;\n"
+                    f"  'pr list') cat '{runner_tmp / 'prs.json'}' ;;\n"
+                    "  'pr view') echo OPEN ;;\n"
                     "  'api /users/'*) echo 42 ;;\n"
                     f"  'api /repos/'*) cat '{runner_tmp / 'compare.json'}' ;;\n"
                     "  'auth setup-git') exit 0 ;;\n"
                     "  'pr create') exit 0 ;;\n"
+                    "  'pr close') exit 0 ;;\n"
+                    "  'pr comment') exit 0 ;;\n"
+                    "  'pr merge') exit 0 ;;\n"
                     "  *) exit 0 ;;\n"
                     "esac\n",
                     encoding="utf-8",
@@ -650,24 +664,36 @@ class CatalogParsingTests(unittest.TestCase):
                     text=True,
                     check=False,
                 )
-                if expect in ("refuse", "refuse_pr", "refuse_close"):
+                log_text = gh_log.read_text(encoding="utf-8")
+                if expect in ("refuse", "refuse_pr", "refuse_close", "refuse_human_pr"):
                     self.assertNotEqual(proc.returncode, 0)
-                    expected_msg = "Refusing to close" if expect == "refuse_close" else "Refusing to overwrite"
+                    expected_msg = {
+                        "refuse": "Refusing to overwrite",
+                        "refuse_pr": "Refusing to overwrite",
+                        "refuse_close": "Refusing to close",
+                        "refuse_human_pr": "non-bot open PR(s) exist",
+                    }[expect]
                     self.assertIn(expected_msg, proc.stderr)
-                    self.assertNotIn("pr close", gh_log.read_text(encoding="utf-8"))
+                    self.assertNotIn("pr close", log_text)
                     self.assertEqual(
                         _git(origin, "rev-parse", "refs/heads/catalog/bump"),
                         existing_sha,
                     )
+                elif expect == "close_ok":
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn("pr close 7 --comment", log_text)
+                    self.assertNotIn("--delete-branch", log_text)
+                    ls_out = _git(origin, "ls-remote", "--heads", str(origin), "refs/heads/catalog/bump")
+                    self.assertEqual(ls_out, "")
                 else:
                     self.assertEqual(proc.returncode, 0, proc.stderr)
-                    self.assertIn("pr create", gh_log.read_text(encoding="utf-8"))
+                    self.assertIn("pr create", log_text)
+                    new_sha = _git(origin, "rev-parse", "refs/heads/catalog/bump")
+                    if expect == "ok_auto":
+                        self.assertIn(f"--match-head-commit {new_sha}", log_text)
                     if expect == "recover":
                         self.assertIn("Recovering orphaned bot-owned branch", proc.stdout)
-                    self.assertNotEqual(
-                        _git(origin, "rev-parse", "refs/heads/catalog/bump"),
-                        existing_sha,
-                    )
+                    self.assertNotEqual(new_sha, existing_sha)
 
     def test_strip_yaml_scalar_quoted_with_inline_comment(self) -> None:
         self.assertEqual(cb._strip_yaml_scalar('"../skills/extra" # local skill'), "../skills/extra")

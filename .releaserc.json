@@ -9,13 +9,17 @@
 				"releaseRules": [
 					{ "breaking": true, "scope": "catalog", "release": "major" },
 					{ "breaking": true, "scope": "skills", "release": "major" },
+					{ "breaking": true, "scope": "fleet-agents", "release": "major" },
 					{ "type": "feat", "scope": "catalog", "release": "minor" },
 					{ "type": "feat", "scope": "skills", "release": "minor" },
+					{ "type": "feat", "scope": "fleet-agents", "release": "minor" },
 					{ "type": "fix", "scope": "catalog", "release": "patch" },
 					{ "type": "fix", "scope": "skills", "release": "patch" },
+					{ "type": "fix", "scope": "fleet-agents", "release": "patch" },
 					{ "type": "perf", "scope": "catalog", "release": "patch" },
 					{ "type": "perf", "scope": "skills", "release": "patch" },
-					{ "scope": "!(catalog|skills)", "release": false },
+					{ "type": "perf", "scope": "fleet-agents", "release": "patch" },
+					{ "scope": "!(catalog|skills|fleet-agents)", "release": false },
 					{ "scope": null, "release": false }
 				]
 			}
