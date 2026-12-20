@@ -5,10 +5,77 @@ min_version = "2026.12.14"
 
 [tools]
 apm = { version = "1.0.0", minimum_release_age = "0s" }
+betterleaks = "2.0.3"
+ghalint = "1.6.0"
+hk = { version = "2.18.0", workflow = "release.yml", minimum_release_age = "0s" }
 # required for npm:semantic-release
 node = "26.15.1"
 "npm:semantic-release" = "26.0.3"
+pkl = "0.33.2"
+ruff = "0.17.8"
+tombi = "1.12.0"
+zizmor = "1.33.1"
 
 [settings]
 lockfile = true
 lockfile_platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
+
+[doctor.checks.apm-doctor]
+description = "APM environment diagnostics (exit code only; upstream has no --format json yet)"
+timeout = "60s"
+run = "apm doctor"
+hint = "Run 'apm doctor -v' to inspect git, network, auth, or marketplace configuration issues."
+
+[doctor.checks.hk-validate]
+description = "hk.pkl evaluates cleanly with zero warnings"
+timeout = "60s"
+run = "hk validate --json --deny-warnings"
+hint = "Run 'hk validate --json --deny-warnings' to inspect hk.pkl errors or warnings."
+
+[doctor.checks.catalog-bump-check]
+description = "catalog/apm.yml matches catalog-sources.toml offline with valid 40-hex pins and local deps"
+timeout = "60s"
+run = "python3 scripts/catalog_bump.py check"
+hint = "Run 'python3 scripts/catalog_bump.py check' and align catalog/apm.yml with catalog-sources.toml."
+
+[doctor.checks.apm-audit]
+description = "Isolated apm install -g and apm audit --ci --no-policy -f json pass all checks"
+timeout = "300s"
+run = "python3 scripts/apm_audit_gate.py"
+hint = "Run 'python3 scripts/apm_audit_gate.py' to inspect failing apm audit checks."
+
+[doctor.checks.catalog-bump-workflow]
+description = "catalog-bump.yml branch-ownership guard passes all 9 simulated GitHub scenarios"
+timeout = "60s"
+run = "python3 scripts/check_catalog_bump_workflow.py"
+hint = "Run 'python3 scripts/check_catalog_bump_workflow.py' to see which ownership scenario failed."
+
+[doctor.checks.releaserc-scopes]
+description = ".releaserc.json restricts releases to catalog, skills, and fleet-agents scopes"
+timeout = "30s"
+run = "python3 scripts/check_releaserc.py"
+hint = "Run 'python3 scripts/check_releaserc.py' to inspect invalid or shadowing releaseRules."
+
+[doctor.checks.zizmor]
+description = "GitHub Actions workflows pass pedantic zizmor security checks"
+timeout = "60s"
+run = "zizmor --no-progress --pedantic .github/workflows"
+hint = "Run 'zizmor --no-progress --pedantic .github/workflows' to inspect workflow findings."
+
+[doctor.checks.betterleaks]
+description = "Repository working tree passes betterleaks secret scanning"
+timeout = "60s"
+run = "betterleaks auto --no-banner ."
+hint = "Run 'betterleaks auto --no-banner .' and remove any detected secret material."
+
+[doctor.checks.ruff]
+description = "Python scripts (excluding upstream-mirrored scripts/skills.py) and tests pass ruff"
+timeout = "60s"
+run = "ruff check --exclude scripts/skills.py scripts tests"
+hint = "Run 'ruff check --exclude scripts/skills.py scripts tests' to inspect lint findings."
+
+[doctor.checks.sync-workflow-uses-local-skills]
+description = "sync.yml discovers local catalog skills via scripts/catalog_bump.py local-skills"
+timeout = "30s"
+run = "grep -q 'scripts/catalog_bump.py local-skills' .github/workflows/sync.yml"
+hint = "Use 'python3 scripts/catalog_bump.py local-skills' in .github/workflows/sync.yml instead of parsing apm.yml with awk."

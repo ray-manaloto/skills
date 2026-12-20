@@ -83,6 +83,9 @@ ALLOWED_FRONTMATTER_KEYS = frozenset(
 )
 SHELL_INJECTION_RE = re.compile(r"!`|^(?:[ \t>*+-]|\d+\.)*(?:`{3,}|~{3,})!", re.MULTILINE)
 ALLOWED_EXTENSIONLESS_TEXT_FILES = frozenset({"license", "notice", "copying"})
+ALLOWED_TOPLEVEL_LICENSE_TEXT_FILES = frozenset(
+    {"license.txt", "notice.txt", "copying.txt"}
+)
 ALLOWED_DATA_DIRS = frozenset({"references", "reference", "docs", "doc", "examples"})
 BLOCKED_DATA_FILENAMES = SENSITIVE_FILENAMES | frozenset(
     {
@@ -103,7 +106,6 @@ BLOCKED_DATA_FILENAMES = SENSITIVE_FILENAMES | frozenset(
         "compose.yaml",
     }
 )
-BLOCKED_COMPOSE_YAML_RE = re.compile(r"^(?:docker-)?compose(?:[.-][^/]*)?\.ya?ml$")
 ALLOWED_DIFF_STATES = frozenset(
     {
         ("A", "000000", "100644"),
@@ -165,7 +167,7 @@ class BumpOutcome:
     old_sha: str
     new_sha: str
     resolved_ref: str
-    status: str  # "unchanged", "bumped", "ahead-of-tag"
+    status: str  # "unchanged", "bumped", "ahead-of-tag", "ahead-of-branch", "broken-subpath"
     blocked_reasons: tuple[str, ...] = ()
     error: str | None = None
 
@@ -1004,7 +1006,6 @@ def _check_plain_text_blob(
     *,
     check_shell_injection: bool = False,
     validate_json: bool = False,
-    validate_yaml: bool = False,
 ) -> list[str]:
     reasons: list[str] = []
     checks = []
@@ -1033,23 +1034,6 @@ def _check_plain_text_blob(
                 _load_json_no_dupes(raw, f"{entry.path} ({label})")
             except (CatalogError, ValueError) as exc:
                 reasons.append(f"{entry.path} ({label}): invalid JSON data ({exc})")
-        if validate_yaml:
-            normalized = text.replace("\r\n", "\n")
-            yaml_err = _validate_yaml_subset_syntax(
-                normalized.split("\n"), f"{entry.path} ({label})", require_mapping=False
-            )
-            if yaml_err:
-                reasons.append(yaml_err)
-            else:
-                try:
-                    parsed_yaml = _load_yaml_no_dupes(normalized, f"{entry.path} ({label})")
-                except CatalogError as exc:
-                    reasons.append(str(exc))
-                else:
-                    if parsed_yaml is None:
-                        reasons.append(
-                            f"{entry.path} ({label}): full YAML parser (PyYAML) unavailable; cannot approve for auto-merge"
-                        )
     return reasons
 
 
@@ -1521,18 +1505,21 @@ def evaluate_diff_entries(
                         repo_dir, old_sha, new_sha, entry, check_shell_injection=True
                     )
                 )
-            elif lower_base in ALLOWED_EXTENSIONLESS_TEXT_FILES or (
-                lower_base.endswith(".txt")
-                and lower_base != "cmakelists.txt"
-                and "requirements" not in lower_base
-                and "constraints" not in lower_base
+            elif (
+                (len(parts) == 1 and lower_base in (ALLOWED_EXTENSIONLESS_TEXT_FILES | ALLOWED_TOPLEVEL_LICENSE_TEXT_FILES))
+                or (
+                    lower_base.endswith(".txt")
+                    and bool(parent_dirs_lower & ALLOWED_DATA_DIRS)
+                    and lower_base != "cmakelists.txt"
+                    and "requirements" not in lower_base
+                    and "constraints" not in lower_base
+                )
             ):
                 allowlisted = True
                 entry_reasons.extend(_check_plain_text_blob(repo_dir, old_sha, new_sha, entry))
             elif (
-                lower_base.endswith((".json", ".yaml", ".yml"))
+                lower_base.endswith(".json")
                 and lower_base not in BLOCKED_DATA_FILENAMES
-                and not BLOCKED_COMPOSE_YAML_RE.match(lower_base)
                 and bool(parent_dirs_lower & ALLOWED_DATA_DIRS)
             ):
                 allowlisted = True
@@ -1542,8 +1529,7 @@ def evaluate_diff_entries(
                         old_sha,
                         new_sha,
                         entry,
-                        validate_json=lower_base.endswith(".json"),
-                        validate_yaml=lower_base.endswith((".yaml", ".yml")),
+                        validate_json=True,
                     )
                 )
 
@@ -1838,7 +1824,13 @@ def format_summary(
     lines = ["## Upstream catalog pin check", ""]
     for outcome in outcomes:
         s = outcome.source
-        if outcome.error:
+        if outcome.status == "broken-subpath":
+            lines.append(
+                f"- **{s.name}** (`{s.repo}`, `{s.track}:{outcome.resolved_ref}`): "
+                f"keeping `{outcome.old_sha[:7]}` — **broken upstream subpath** (other plugins unaffected): "
+                f"{outcome.error}"
+            )
+        elif outcome.error:
             lines.append(f"- **{s.name}** (`{s.repo}`): ERROR — {outcome.error}")
         elif outcome.status == "unchanged":
             lines.append(
@@ -2111,7 +2103,6 @@ def cmd_update(
                     continue
                 subpath_err = verify_subpath_exists(repo_dir, resolved_sha, source.path)
                 if subpath_err is not None:
-                    any_error = True
                     any_blocked = True
                     outcomes.append(
                         BumpOutcome(
@@ -2119,7 +2110,8 @@ def cmd_update(
                             old_sha=entry.ref,
                             new_sha=entry.ref,
                             resolved_ref=ref_label,
-                            status="unchanged",
+                            status="broken-subpath",
+                            blocked_reasons=(subpath_err,),
                             error=subpath_err,
                         )
                     )
@@ -2194,6 +2186,13 @@ def cmd_update(
                 )
         print("error: one or more upstream plugin lookups failed", file=sys.stderr)
         return 1
+    broken_subpaths = [o for o in outcomes if o.status == "broken-subpath"]
+    for outcome in broken_subpaths:
+        sanitized = re.sub(r"(https?://)[^/@\s]+@", r"\1***@", outcome.error or "")
+        print(
+            f"warning: {outcome.source.name} ({outcome.source.repo}): {sanitized}",
+            file=sys.stderr,
+        )
     print(f"ok: checked {len(matched)} plugins, bumped {bumped_count}, auto-merge={str(auto_merge).lower()}")
     return 0
 

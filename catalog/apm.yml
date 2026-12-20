@@ -3,20 +3,27 @@ version: 1.0.0
 description: Pinned plugin, skill, and uniform MCP catalog for dotfiles-v2
 dependencies:
   apm:
+    - jsnnmsc/10000x-engineer#def8f28dfe7aadebf016c2f1cd718b30f7f0187e
     - anthropics/claude-plugins-official/plugins/clangd-lsp#c9308d8f85c0dd11919e9c9620743e5246980241
     - git: https://github.com/openai/codex-plugin-cc
       path: plugins/codex
       ref: db52e28f4d9ded852ab3942cea316258ae4ef346
       targets: [claude]
+    - google-gemini/demolab#482f4ef68d6faf4daca4443aca7a63d073f8f21d
     - google/elephant-goldfish-model#3eeb6e990fce6b160e68811fb7534247c6a26a80
     - google-gemini/gemini-skills#f4f25e3c8b55af599231b0a00f97dfd56d031cb2
     - jordan-gibbs/hyperresearch#ea74a73af425b7ab855864be9fdb6355de90d2bd
     - mvanhorn/last30days-skill#827d1080b3dfde26158dc8705176d3dfbef8061c
     - mattpocock/skills#6634aff3416b6cd9cc6ac825ab68349096ff35eb
+    - openai/plugins/plugins/openai-developers/skills/agents-sdk#9eb71b6f05d57134d5f7ec35875f9e6bf0338eb4
+    - openai/plugins/plugins/openai-developers/skills/build-chatgpt-app#9eb71b6f05d57134d5f7ec35875f9e6bf0338eb4
+    - openai/plugins/plugins/openai-developers/skills/chatgpt-app-submission#9eb71b6f05d57134d5f7ec35875f9e6bf0338eb4
+    - openai/plugins/plugins/openai-developers/skills/openai-api-troubleshooting#9eb71b6f05d57134d5f7ec35875f9e6bf0338eb4
     - git: https://github.com/OthmanAdi/planning-with-files
       ref: 3cc19dff50082b3e3bb79b92a48393ce1fcb91ce
       targets: [claude]
     - anthropics/claude-plugins-official/plugins/plugin-dev#c9308d8f85c0dd11919e9c9620743e5246980241
+    - cursor/plugins/harness/pstack/claude-code/skills#6e5454d3122958dd6a90e7299668a37cf2440ec3
     - git: https://github.com/microsoft/TokenEconomizer
       path: plugin
       ref: 7cdeb264383e9600445b1d86a6d5a4304a540ead
@@ -35,3 +42,7 @@ dependencies:
       args: [x, "npm:@opencode/browse", "--", browse, mcp]
       env:
         OPENCODE_BROWSER_AUTO_UPDATE: "off"
+    - name: openaiDeveloperDocs
+      registry: false
+      transport: streamable-http
+      url: https://developers.openai.com/mcp

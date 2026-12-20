@@ -1,0 +1,69 @@
+// hk-config v3.0.0 — pinned to immutable commit SHA (tags are movable).
+amends
+  "https://raw.githubusercontent.com/ray-manaloto/hk-config/7e2e6552f3bb9657499b6fec8488d5c9bb821356/presets.pkl"
+
+import "hk:/Builtins.pkl"
+import
+  "https://raw.githubusercontent.com/ray-manaloto/hk-config/7e2e6552f3bb9657499b6fec8488d5c9bb821356/helpers.pkl"
+
+recheck_after_fix = true
+
+env { ["GIT_OPTIONAL_LOCKS"] = "0" }
+
+local const picked =
+  helpers.pick(new Listing {
+    "betterleaks"
+    "hk"
+    "tombi"
+  })
+
+local const betterleaksStep = picked["betterleaks"] as Step
+local const githubActionsGroup = helpers.lintSteps()["github-actions"] as Group
+local const hkGroup = picked["hk"] as Group
+local const tombiGroup = picked["tombi"] as Group
+
+local const gateSteps: Mapping<String, Step | Group> = new {
+  ["betterleaks"] = (betterleaksStep) {
+    exclude = (betterleaksStep.exclude ?? List()) + List("mise.lock")
+  }
+  ["zizmor"] = (githubActionsGroup.steps["zizmor"] as Step) {
+    depends = List()
+  }
+  ["ghalint"] = (githubActionsGroup.steps["ghalint"] as Step) {
+    depends = List()
+  }
+  ["hk-validate"] = hkGroup.steps["hk-validate"]
+  ["tombi"] = tombiGroup.steps["tombi"]
+  ["ruff"] = (Builtins.ruff) {
+    glob = List("scripts/**/*.py", "tests/**/*.py")
+    exclude = List("scripts/skills.py")
+  }
+  ["catalog-bump-check"] = new Step {
+    glob = List("catalog/apm.yml", "catalog-sources.toml", "scripts/catalog_bump.py")
+    check = "python3 scripts/catalog_bump.py check"
+  }
+  ["apm-audit"] = new Step {
+    glob = List("apm.yml", "apm.lock.yaml", "catalog/**", "skills/**", "plugins/**")
+    check = "python3 scripts/apm_audit_gate.py"
+  }
+  ["catalog-bump-workflow"] = new Step {
+    glob = List(".github/workflows/catalog-bump.yml", "scripts/check_catalog_bump_workflow.py")
+    check = "python3 scripts/check_catalog_bump_workflow.py"
+  }
+  ["releaserc-scopes"] = new Step {
+    glob = List(".releaserc.json", "scripts/check_releaserc.py")
+    check = "python3 scripts/check_releaserc.py"
+  }
+}
+
+hooks {
+  ["pre-commit"] {
+    steps = gateSteps
+  }
+  ["pre-push"] {
+    steps = gateSteps
+  }
+  ["check"] {
+    steps = gateSteps
+  }
+}
