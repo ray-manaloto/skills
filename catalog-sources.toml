@@ -1,4 +1,10 @@
 [[plugin]]
+name = "10000x-engineer"
+repo = "jsnnmsc/10000x-engineer"
+track = "branch"
+branch = "main"
+
+[[plugin]]
 name = "clangd-lsp"
 repo = "anthropics/claude-plugins-official"
 path = "plugins/clangd-lsp"
@@ -10,6 +16,12 @@ name = "codex"
 repo = "openai/codex-plugin-cc"
 path = "plugins/codex"
 track = "tag"
+
+[[plugin]]
+name = "demolab"
+repo = "google-gemini/demolab"
+track = "branch"
+branch = "main"
 
 [[plugin]]
 name = "egm"
@@ -40,6 +52,34 @@ track = "branch"
 branch = "main"
 
 [[plugin]]
+name = "openai-developers-agents-sdk"
+repo = "openai/plugins"
+path = "plugins/openai-developers/skills/agents-sdk"
+track = "branch"
+branch = "main"
+
+[[plugin]]
+name = "openai-developers-api-troubleshooting"
+repo = "openai/plugins"
+path = "plugins/openai-developers/skills/openai-api-troubleshooting"
+track = "branch"
+branch = "main"
+
+[[plugin]]
+name = "openai-developers-build-chatgpt-app"
+repo = "openai/plugins"
+path = "plugins/openai-developers/skills/build-chatgpt-app"
+track = "branch"
+branch = "main"
+
+[[plugin]]
+name = "openai-developers-chatgpt-app-submission"
+repo = "openai/plugins"
+path = "plugins/openai-developers/skills/chatgpt-app-submission"
+track = "branch"
+branch = "main"
+
+[[plugin]]
 name = "planning-with-files"
 repo = "OthmanAdi/planning-with-files"
 track = "tag"
@@ -48,6 +88,13 @@ track = "tag"
 name = "plugin-dev"
 repo = "anthropics/claude-plugins-official"
 path = "plugins/plugin-dev"
+track = "branch"
+branch = "main"
+
+[[plugin]]
+name = "pstack"
+repo = "cursor/plugins"
+path = "harness/pstack/claude-code/skills"
 track = "branch"
 branch = "main"
 
