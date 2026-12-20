@@ -4,10 +4,10 @@
 min_version = "2026.12.14"
 
 [tools]
-apm = { version = "1.0.0", minimum_release_age = "0s" }
+apm = "1.0.0"
 betterleaks = "2.0.3"
 ghalint = "1.6.0"
-hk = { version = "2.18.0", workflow = "release.yml", minimum_release_age = "0s" }
+hk = { version = "2.18.0", workflow = "release.yml" }
 # required for npm:semantic-release
 node = "26.15.1"
 "npm:semantic-release" = "26.0.3"
@@ -39,7 +39,7 @@ run = "python3 scripts/catalog_bump.py check"
 hint = "Run 'python3 scripts/catalog_bump.py check' and align catalog/apm.yml with catalog-sources.toml."
 
 [doctor.checks.apm-audit]
-description = "Isolated apm install -g and apm audit --ci --no-policy -f json pass all checks"
+description = "Isolated apm install -g and apm audit --ci -f json pass all checks"
 timeout = "480s"
 run = "python3 scripts/apm_audit_gate.py"
 hint = "Run 'python3 scripts/apm_audit_gate.py' to inspect failing apm audit checks."

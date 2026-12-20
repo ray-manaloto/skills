@@ -17,30 +17,28 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import catalog_bump as cb
 
 
-def _git(repo: Path, *args: str) -> str:
-    strip = {
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_COMMON_DIR",
-        "GIT_CONFIG",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_DIR",
-        "GIT_IMPLICIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_NAMESPACE",
-        "GIT_NO_REPLACE_OBJECTS",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_PREFIX",
-        "GIT_REPLACE_REF_BASE",
-        "GIT_WORK_TREE",
-    }
-    env = {k: v for k, v in os.environ.items() if k not in strip}
+def _git_env(**extra: str) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env["GIT_CONFIG_GLOBAL"] = "/dev/null"
     env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.update(extra)
+    return env
+
+
+def _assert_under_temp(path: Path) -> None:
+    tmp_root = Path(tempfile.gettempdir()).resolve()
+    resolved = path.resolve()
+    if not resolved.is_relative_to(tmp_root):
+        raise AssertionError(f"refusing to run git fixture outside temp dir {tmp_root}: {resolved}")
+
+
+def _git(repo: Path, *args: str) -> str:
+    _assert_under_temp(repo)
     proc = subprocess.run(
         ["git", "-c", "core.hooksPath=/dev/null", *args],
         cwd=repo,
-        env=env,
+        env=_git_env(),
         check=True,
         capture_output=True,
         text=True,
@@ -49,8 +47,12 @@ def _git(repo: Path, *args: str) -> str:
 
 
 def _init_repo(path: Path) -> None:
+    _assert_under_temp(path)
     path.mkdir(parents=True, exist_ok=True)
     _git(path, "init", "-q", "-b", "main")
+    git_dir = Path(_git(path, "rev-parse", "--absolute-git-dir")).resolve()
+    if not git_dir.is_relative_to(path.resolve()):
+        raise AssertionError(f"fixture git dir escaped repo {path.resolve()}: {git_dir}")
     _git(path, "config", "user.name", "Test User")
     _git(path, "config", "user.email", "test@example.invalid")
 
@@ -73,10 +75,11 @@ def _commit(repo: Path, files: dict[str, str], msg: str, symlinks: dict[str, str
 
 def _commit_index_blob(repo: Path, parent: str, rel_path: str, content: str, msg: str, mode: str = "100644") -> str:
     """Create a commit adding/updating a blob directly via the git index (case-safe)."""
+    _assert_under_temp(repo)
     with tempfile.TemporaryDirectory() as tmp_idx:
-        env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp_idx) / "index")}
+        env = _git_env(GIT_INDEX_FILE=str(Path(tmp_idx) / "index"))
         subprocess.run(
-            ["git", "read-tree", parent],
+            ["git", "-c", "core.hooksPath=/dev/null", "read-tree", parent],
             cwd=repo,
             env=env,
             check=True,
@@ -84,15 +87,16 @@ def _commit_index_blob(repo: Path, parent: str, rel_path: str, content: str, msg
             text=True,
         )
         oid = subprocess.run(
-            ["git", "hash-object", "-w", "--stdin"],
+            ["git", "-c", "core.hooksPath=/dev/null", "hash-object", "-w", "--stdin"],
             cwd=repo,
+            env=env,
             input=content,
             check=True,
             capture_output=True,
             text=True,
         ).stdout.strip()
         subprocess.run(
-            ["git", "update-index", "--add", "--cacheinfo", f"{mode},{oid},{rel_path}"],
+            ["git", "-c", "core.hooksPath=/dev/null", "update-index", "--add", "--cacheinfo", f"{mode},{oid},{rel_path}"],
             cwd=repo,
             env=env,
             check=True,
@@ -100,7 +104,7 @@ def _commit_index_blob(repo: Path, parent: str, rel_path: str, content: str, msg
             text=True,
         )
         tree = subprocess.run(
-            ["git", "write-tree"],
+            ["git", "-c", "core.hooksPath=/dev/null", "write-tree"],
             cwd=repo,
             env=env,
             check=True,
@@ -108,8 +112,9 @@ def _commit_index_blob(repo: Path, parent: str, rel_path: str, content: str, msg
             text=True,
         ).stdout.strip()
         return subprocess.run(
-            ["git", "commit-tree", tree, "-p", parent, "-m", msg],
+            ["git", "-c", "core.hooksPath=/dev/null", "commit-tree", tree, "-p", parent, "-m", msg],
             cwd=repo,
+            env=env,
             check=True,
             capture_output=True,
             text=True,

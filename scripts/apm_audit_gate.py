@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Blocking gate that runs `apm audit --ci --no-policy -f json` and fails on any failing check.
+"""Blocking gate that runs `apm audit --ci -f json` and fails on any failing check.
 
 In a consumer repo that already has both `apm.yml` and `apm.lock.yaml` at the root,
-runs `apm audit --ci --no-policy -f json` directly in the repository root.
+runs `apm audit --ci -f json` directly in the repository root.
 
 In this catalog repository (where `catalog/apm.yml` has no committed `apm.lock.yaml`),
 creates an isolated temporary HOME with harness config env vars stripped, declares the
 local `catalog/` path in `<tmp>/.apm/apm.yml`, runs `apm install -g`, and then runs
-`apm audit --ci --no-policy -f json` in `<tmp>/.apm`.
+`apm audit --ci -f json` in `<tmp>/.apm`.
 """
 
 from __future__ import annotations
@@ -35,21 +35,6 @@ STRIP_ENV_VARS = (
     "XDG_STATE_HOME",
     "GH_TOKEN",
     "GITHUB_TOKEN",
-    "GIT_CONFIG_SYSTEM",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_CONFIG",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_DIR",
-    "GIT_IMPLICIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_NAMESPACE",
-    "GIT_NO_REPLACE_OBJECTS",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_PREFIX",
-    "GIT_REPLACE_REF_BASE",
-    "GIT_WORK_TREE",
 )
 
 
@@ -58,7 +43,11 @@ def _scrub_url_creds(text: str) -> str:
 
 
 def _sanitized_env(fake_home: Path) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in STRIP_ENV_VARS}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in STRIP_ENV_VARS and not k.startswith("GIT_")
+    }
     env["HOME"] = str(fake_home)
     env["APM_HOME"] = str(fake_home / ".apm")
     env["GIT_CONFIG_GLOBAL"] = "/dev/null"
@@ -309,7 +298,7 @@ def run_gate(root: Path, catalog_dir: Path, targets: list[str]) -> int:
     if root_manifest.is_file() and root_lock.is_file():
         try:
             proc = subprocess.run(
-                [apm_bin, "audit", "--ci", "--no-policy", "-f", "json"],
+                [apm_bin, "audit", "--ci", "-f", "json"],
                 cwd=root,
                 check=False,
                 capture_output=True,
@@ -377,7 +366,7 @@ def run_gate(root: Path, catalog_dir: Path, targets: list[str]) -> int:
 
         try:
             audit_proc = subprocess.run(
-                [apm_bin, "audit", "--ci", "--no-policy", "-f", "json"],
+                [apm_bin, "audit", "--ci", "-f", "json"],
                 cwd=apm_home,
                 env=env,
                 check=False,

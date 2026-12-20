@@ -19,32 +19,23 @@ ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "catalog-bump.yml"
 
 
-GIT_LOCAL_ENV_VARS = (
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_CONFIG",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_DIR",
-    "GIT_IMPLICIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_NAMESPACE",
-    "GIT_NO_REPLACE_OBJECTS",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_PREFIX",
-    "GIT_REPLACE_REF_BASE",
-    "GIT_WORK_TREE",
-)
-
-
 def _git_env() -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in GIT_LOCAL_ENV_VARS}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env["GIT_CONFIG_GLOBAL"] = "/dev/null"
     env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
     return env
 
 
+def _assert_under_temp(path: Path) -> None:
+    tmp_root = Path(tempfile.gettempdir()).resolve()
+    resolved = path.resolve()
+    if not resolved.is_relative_to(tmp_root):
+        raise AssertionError(f"refusing to run git fixture outside temp dir {tmp_root}: {resolved}")
+
+
 def _git(repo: Path, *args: str) -> str:
+    _assert_under_temp(repo)
     proc = subprocess.run(
         ["git", "-c", "core.hooksPath=/dev/null", *args],
         cwd=repo,
@@ -57,8 +48,12 @@ def _git(repo: Path, *args: str) -> str:
 
 
 def _init_repo(path: Path) -> None:
+    _assert_under_temp(path)
     path.mkdir(parents=True, exist_ok=True)
     _git(path, "init", "-q", "-b", "main")
+    git_dir = Path(_git(path, "rev-parse", "--absolute-git-dir")).resolve()
+    if not git_dir.is_relative_to(path.resolve()):
+        raise AssertionError(f"fixture git dir escaped repo {path.resolve()}: {git_dir}")
     _git(path, "config", "user.name", "Test User")
     _git(path, "config", "user.email", "test@example.invalid")
 
