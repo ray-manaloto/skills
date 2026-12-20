@@ -609,7 +609,12 @@ def resolve_plugin_ref(source: PluginSource) -> tuple[str, str]:
         ref_spec = f"refs/heads/{source.branch}"
         out = git("ls-remote", remote, ref_spec).stdout.strip()
         lines = [line.split("\t") for line in out.splitlines() if line.strip()]
-        if len(lines) != 1 or len(lines[0]) != 2 or not SHA40_RE.match(lines[0][0]):
+        if (
+            len(lines) != 1
+            or len(lines[0]) != 2
+            or lines[0][1] != ref_spec
+            or not SHA40_RE.match(lines[0][0])
+        ):
             raise CatalogError(f"{source.name}: failed to resolve branch {ref_spec!r}")
         return lines[0][0], source.branch
 
@@ -982,6 +987,12 @@ def _check_frontmatter(
     for key in parsed:
         if not isinstance(key, str) or key.lower() not in ALLOWED_FRONTMATTER_KEYS:
             return f"{path}: YAML frontmatter key {key!r} is outside auto-merge allowlist"
+    if require_frontmatter:
+        lowered = {k.lower(): v for k, v in parsed.items() if isinstance(k, str)}
+        for req_key in ("name", "description"):
+            val = lowered.get(req_key)
+            if not isinstance(val, str) or not val.strip():
+                return f"{path}: SKILL.md frontmatter requires non-empty string {req_key!r}"
     return None
 
 

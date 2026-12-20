@@ -211,6 +211,24 @@ class CatalogParsingTests(unittest.TestCase):
             sha, label = cb.resolve_plugin_ref(source)
         self.assertEqual((sha, label), (sha_commit, "v1.0.0"))
 
+    def test_resolve_plugin_ref_rejects_mismatched_branch_ref(self) -> None:
+        sha = "3" * 40
+        source = cb.PluginSource(name="demo", repo="owner/demo", path="", track="branch", branch="main")
+        with (
+            mock.patch.object(
+                cb,
+                "git",
+                return_value=subprocess.CompletedProcess(
+                    ["git"],
+                    0,
+                    stdout=f"{sha}\trefs/heads/other/main\n",
+                    stderr="",
+                ),
+            ),
+            self.assertRaises(cb.CatalogError),
+        ):
+            cb.resolve_plugin_ref(source)
+
     def test_run_apm_crosscheck_strips_tokens_and_catches_timeout(self) -> None:
         seen_envs: list[dict[str, str]] = []
 
@@ -514,17 +532,33 @@ class CatalogParsingTests(unittest.TestCase):
         )
         self.assertIn("git ls-remote --heads origin", step_script)
         self.assertIn("verify_bot_owned_tip", step_script)
+        self.assertIn("createCommitOnBranch", step_script)
 
         bot_pr = json.dumps(
-            [{"number": 7, "isCrossRepository": False, "author": {"is_bot": True, "login": "sync-app[bot]"}}]
+            [
+                {
+                    "number": 7,
+                    "isCrossRepository": False,
+                    "baseRefName": "main",
+                    "author": {"is_bot": True, "login": "sync-app[bot]"},
+                }
+            ]
         )
         human_pr = json.dumps(
-            [{"number": 9, "isCrossRepository": False, "author": {"is_bot": False, "login": "maintainer"}}]
+            [
+                {
+                    "number": 9,
+                    "isCrossRepository": False,
+                    "baseRefName": "main",
+                    "author": {"is_bot": False, "login": "maintainer"},
+                }
+            ]
         )
         cases = (
             ("fresh_branch", False, "[]", "ok", False, "false"),
             ("fresh_branch_auto_merge", False, "[]", "ok_auto", False, "true"),
             ("unowned_human_branch", True, "[]", "refuse", False, "false"),
+            ("unsigned_spoofed_bot_branch_refused", True, "[]", "refuse_unsigned", False, "false"),
             ("human_open_pr_refused", True, human_pr, "refuse_human_pr", False, "false"),
             ("orphan_bot_branch_recovery", True, "[]", "recover", False, "false"),
             ("open_pr_with_maintainer_commit", True, bot_pr, "refuse_pr", False, "false"),
@@ -550,26 +584,30 @@ class CatalogParsingTests(unittest.TestCase):
                 _git(work, "push", "-q", "origin", "main")
 
                 existing_sha = ""
-                compare_payload = json.dumps({"ahead_by": 0, "commits": []})
+                compare_payload = json.dumps({"ahead_by": 0, "commits": [], "files": []})
                 if existing_remote:
                     _git(work, "checkout", "-q", "-b", "catalog/bump")
-                    if expect in ("recover", "close_ok"):
+                    if expect in ("recover", "close_ok", "refuse_unsigned"):
                         (work / "catalog" / "apm.yml").write_text("v1.5\n", encoding="utf-8")
                         _git(work, "add", "--", "catalog/apm.yml")
                         _git(work, "commit", "-q", "-m", "bot bump")
                         tip_sha = _git(work, "rev-parse", "HEAD")
+                        verified = expect != "refuse_unsigned"
                         compare_payload = json.dumps(
                             {
                                 "ahead_by": 1,
+                                "files": [{"filename": "catalog/apm.yml"}],
                                 "commits": [
                                     {
                                         "sha": tip_sha,
                                         "parents": [{"sha": "0" * 40}],
                                         "author": {"type": "Bot", "login": "sync-app[bot]"},
-                                        "committer": {"type": "Bot", "login": "sync-app[bot]"},
+                                        "committer": {"login": "web-flow"},
                                         "commit": {
-                                            "author": {"email": "42+sync-app[bot]@users.noreply.github.com"},
-                                            "committer": {"email": "42+sync-app[bot]@users.noreply.github.com"},
+                                            "verification": {
+                                                "verified": verified,
+                                                "reason": "valid" if verified else "unsigned",
+                                            }
                                         },
                                     }
                                 ],
@@ -586,26 +624,21 @@ class CatalogParsingTests(unittest.TestCase):
                         compare_payload = json.dumps(
                             {
                                 "ahead_by": 2,
+                                "files": [{"filename": "catalog/apm.yml"}],
                                 "commits": [
                                     {
                                         "sha": "1" * 40,
                                         "parents": [{"sha": "0" * 40}],
                                         "author": {"type": "Bot", "login": "sync-app[bot]"},
-                                        "committer": {"type": "Bot", "login": "sync-app[bot]"},
-                                        "commit": {
-                                            "author": {"email": "42+sync-app[bot]@users.noreply.github.com"},
-                                            "committer": {"email": "42+sync-app[bot]@users.noreply.github.com"},
-                                        },
+                                        "committer": {"login": "web-flow"},
+                                        "commit": {"verification": {"verified": True, "reason": "valid"}},
                                     },
                                     {
                                         "sha": tip_sha,
                                         "parents": [{"sha": "1" * 40}],
                                         "author": {"type": "User", "login": "maintainer"},
-                                        "committer": {"type": "User", "login": "maintainer"},
-                                        "commit": {
-                                            "author": {"email": "m@example.invalid"},
-                                            "committer": {"email": "m@example.invalid"},
-                                        },
+                                        "committer": {"login": "web-flow"},
+                                        "commit": {"verification": {"verified": True, "reason": "valid"}},
                                     },
                                 ],
                             }
@@ -631,20 +664,60 @@ class CatalogParsingTests(unittest.TestCase):
                 gh_stub = bin_dir / "gh"
                 gh_log = tmp_path / "gh.log"
                 gh_stub.write_text(
-                    "#!/usr/bin/env bash\n"
-                    f"echo \"$*\" >> '{gh_log}'\n"
-                    "case \"$1 $2\" in\n"
-                    f"  'pr list') cat '{runner_tmp / 'prs.json'}' ;;\n"
-                    "  'pr view') echo OPEN ;;\n"
-                    "  'api /users/'*) echo 42 ;;\n"
-                    f"  'api /repos/'*) cat '{runner_tmp / 'compare.json'}' ;;\n"
-                    "  'auth setup-git') exit 0 ;;\n"
-                    "  'pr create') exit 0 ;;\n"
-                    "  'pr close') exit 0 ;;\n"
-                    "  'pr comment') exit 0 ;;\n"
-                    "  'pr merge') exit 0 ;;\n"
-                    "  *) exit 0 ;;\n"
-                    "esac\n",
+                    "#!/usr/bin/env python3\n"
+                    "import base64, json, os, subprocess, sys, tempfile\n"
+                    "from pathlib import Path\n"
+                    f"log_path = Path({str(gh_log)!r})\n"
+                    f"runner_tmp = Path({str(runner_tmp)!r})\n"
+                    f"origin = Path({str(origin)!r})\n"
+                    "args = sys.argv[1:]\n"
+                    "with log_path.open('a', encoding='utf-8') as fh:\n"
+                    "    fh.write(' '.join(args) + '\\n')\n"
+                    "if args[:2] == ['pr', 'list']:\n"
+                    "    sys.stdout.write((runner_tmp / 'prs.json').read_text(encoding='utf-8'))\n"
+                    "elif args[:2] == ['pr', 'view']:\n"
+                    "    sys.stdout.write('OPEN\\n')\n"
+                    "elif args[:2] == ['api', 'graphql']:\n"
+                    "    req = json.loads(sys.stdin.read())\n"
+                    "    inp = req['variables']['input']\n"
+                    "    branch = inp['branch']['branchName']\n"
+                    "    expected = inp['expectedHeadOid']\n"
+                    "    ref_name = f'refs/heads/{branch}'\n"
+                    "    cur = subprocess.check_output(['git', 'rev-parse', ref_name], cwd=origin, text=True).strip()\n"
+                    "    if cur != expected:\n"
+                    "        sys.stderr.write(f'expectedHeadOid mismatch: {cur} != {expected}\\n')\n"
+                    "        sys.exit(1)\n"
+                    "    with tempfile.TemporaryDirectory() as td:\n"
+                    "        clone = Path(td) / 'c'\n"
+                    "        subprocess.run(['git', 'clone', '-q', '-b', branch, str(origin), str(clone)], check=True)\n"
+                    "        subprocess.run(['git', 'config', 'user.name', 'sync-app[bot]'], cwd=clone, check=True)\n"
+                    "        subprocess.run(['git', 'config', 'user.email', '42+sync-app[bot]@users.noreply.github.com'], cwd=clone, check=True)\n"
+                    "        for add in inp['fileChanges']['additions']:\n"
+                    "            dest = clone / add['path']\n"
+                    "            dest.parent.mkdir(parents=True, exist_ok=True)\n"
+                    "            dest.write_bytes(base64.b64decode(add['contents']))\n"
+                    "            subprocess.run(['git', 'add', '--', add['path']], cwd=clone, check=True)\n"
+                    "        subprocess.run(['git', 'commit', '-q', '-m', inp['message']['headline']], cwd=clone, check=True)\n"
+                    "        new_oid = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=clone, text=True).strip()\n"
+                    "        subprocess.run(['git', 'push', '-q', 'origin', ref_name], cwd=clone, check=True)\n"
+                    "    sys.stdout.write(new_oid + '\\n')\n"
+                    "elif args[:3] == ['api', '--method', 'POST'] and args[3].endswith('/git/refs'):\n"
+                    "    kv = {}\n"
+                    "    i = 4\n"
+                    "    while i < len(args):\n"
+                    "        if args[i] == '-f':\n"
+                    "            k, v = args[i + 1].split('=', 1)\n"
+                    "            kv[k] = v\n"
+                    "            i += 2\n"
+                    "        else:\n"
+                    "            i += 1\n"
+                    "    chk = subprocess.run(['git', 'show-ref', '--verify', '--quiet', kv['ref']], cwd=origin)\n"
+                    "    if chk.returncode == 0:\n"
+                    "        sys.stderr.write('Reference already exists\\n')\n"
+                    "        sys.exit(1)\n"
+                    "    subprocess.run(['git', 'update-ref', kv['ref'], kv['sha']], cwd=origin, check=True)\n"
+                    "elif len(args) >= 2 and args[0] == 'api' and '/compare/' in args[1]:\n"
+                    "    sys.stdout.write((runner_tmp / 'compare.json').read_text(encoding='utf-8'))\n",
                     encoding="utf-8",
                 )
                 gh_stub.chmod(0o755)
@@ -665,13 +738,14 @@ class CatalogParsingTests(unittest.TestCase):
                     check=False,
                 )
                 log_text = gh_log.read_text(encoding="utf-8")
-                if expect in ("refuse", "refuse_pr", "refuse_close", "refuse_human_pr"):
+                if expect in ("refuse", "refuse_pr", "refuse_close", "refuse_human_pr", "refuse_unsigned"):
                     self.assertNotEqual(proc.returncode, 0)
                     expected_msg = {
                         "refuse": "Refusing to overwrite",
-                        "refuse_pr": "Refusing to overwrite",
+                        "refuse_unsigned": "Refusing to overwrite",
+                        "refuse_pr": "Refusing to touch",
                         "refuse_close": "Refusing to close",
-                        "refuse_human_pr": "non-bot open PR(s) exist",
+                        "refuse_human_pr": "non-bot or unexpected open PR(s) exist",
                     }[expect]
                     self.assertIn(expected_msg, proc.stderr)
                     self.assertNotIn("pr close", log_text)
@@ -1446,6 +1520,25 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
         with mock.patch.object(cb, "_load_yaml_no_dupes", return_value=None):
             err = cb._check_frontmatter(good_block, "SKILL.md", require_frontmatter=True)
             self.assertIn("PyYAML", err or "")
+
+    def test_skill_md_requires_non_empty_name_and_description(self) -> None:
+        cases = (
+            ("missing_description", "---\nname: demo\n---\n\n# Demo\n", {"name": "demo"}),
+            ("missing_name", "---\ndescription: ok\n---\n\n# Demo\n", {"description": "ok"}),
+            (
+                "empty_description",
+                '---\nname: demo\ndescription: ""\n---\n\n# Demo\n',
+                {"name": "demo", "description": "   "},
+            ),
+        )
+        for label, payload, parsed in cases:
+            with (
+                self.subTest(case=label),
+                mock.patch.object(cb, "_load_yaml_no_dupes", return_value=parsed),
+            ):
+                err = cb._check_frontmatter(payload, f"SKILL.md ({label})", require_frontmatter=True)
+                self.assertIsNotNone(err, label)
+                self.assertIn("requires non-empty string", err or "")
 
     def test_shell_injection_re_catches_punctuation_and_blockquotes(self) -> None:
         for snippet in (
