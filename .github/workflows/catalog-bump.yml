@@ -72,7 +72,7 @@ jobs:
           title="$(cat "${RUNNER_TEMP}/title")"
           auto_merge="$(cat "${RUNNER_TEMP}/auto-merge")"
           {
-            echo "Automated bump of pinned catalog plugins in \`apm.yml\`."
+            echo "Automated bump of pinned catalog plugins in \`catalog/apm.yml\`."
             echo
             cat "${RUNNER_TEMP}/summary.md"
           } > "${RUNNER_TEMP}/body.md"
@@ -82,7 +82,7 @@ jobs:
           git config user.email "${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com"
           git fetch origin "${BUMP_BRANCH}" 2>/dev/null || true
           git switch --create "${BUMP_BRANCH}"
-          git add apm.yml
+          git add catalog/apm.yml
           git commit --quiet --message "${title}"
           if [[ -n "${pr}" && "${auto_merge}" != "true" ]]; then
             # Turn auto-merge off before pushing; abort if disabling fails or state is unexpected.

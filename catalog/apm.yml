@@ -21,7 +21,11 @@ dependencies:
       path: plugin
       ref: 7cdeb264383e9600445b1d86a6d5a4304a540ead
       targets: [claude]
-    - path: ./plugins/fleet-agents
+    - git: parent
+      path: skills/codeql
+    - git: parent
+      path: skills/shipkit
+    - path: ../plugins/fleet-agents
       targets: [claude]
   mcp:
     - name: browse

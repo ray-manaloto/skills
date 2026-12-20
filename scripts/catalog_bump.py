@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Bump pinned GitHub plugin commits in apm.yml with a fail-closed diff guard.
+"""Bump pinned GitHub plugin commits in catalog/apm.yml with a fail-closed diff guard.
 
 Commands:
-  check   Validate apm.yml against catalog-sources.toml offline.
+  check   Validate catalog/apm.yml against catalog-sources.toml offline.
   update  Resolve each plugin's tracked branch or latest GitHub release tag,
           inspect upstream diffs for security-sensitive changes, optionally
-          rewrite apm.yml, and run apm lock + apm outdated --format json
+          rewrite catalog/apm.yml, and run apm lock + apm outdated --format json
           strictly as an informational cross-check.
 
 Standard library only. Upstream git fetches are anonymous over HTTPS; optional
@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-APM_FILE = ROOT / "apm.yml"
+APM_FILE = ROOT / "catalog" / "apm.yml"
 CATALOG_SOURCES_FILE = ROOT / "catalog-sources.toml"
 
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -206,6 +206,8 @@ def _finalize_git_block(block: dict[str, tuple[str, int]], start_line: int) -> A
                 return None
         raise CatalogError(f"apm.yml line {start_line + 1}: mapping entry has no 'git:' URL")
     git_url = block["git"][0]
+    if git_url == "parent":
+        return None
     match = GITHUB_URL_RE.match(git_url)
     if not match:
         raise CatalogError(f"apm.yml line {start_line + 1}: unsupported git URL {git_url!r}")
@@ -634,6 +636,87 @@ def inspect_plugin_diff(
         return [f"diff guard failed closed: {exc}"]
 
 
+def _crosscheck_manifest_text(apm_text: str) -> str:
+    """Drop same-repo entries (`git: parent`, `./`, `../`) for standalone apm lock."""
+    lines = apm_text.splitlines(keepends=True)
+    out: list[str] = []
+    in_deps = False
+    deps_indent = -1
+    deps_child_indent: int | None = None
+    in_apm = False
+    apm_indent = -1
+    item_indent: int | None = None
+    item_buf: list[str] = []
+
+    def is_same_repo_item(buf: list[str]) -> bool:
+        if not buf:
+            return False
+        first = buf[0].strip()[2:].strip()
+        if first.startswith(("./", "../")):
+            return True
+        kv = re.match(r"^([A-Za-z_][\w-]*):(.*)$", first)
+        if not kv:
+            return False
+        key = kv.group(1)
+        val = _strip_yaml_scalar(kv.group(2))
+        if key == "git" and val == "parent":
+            return True
+        return key == "path" and val.startswith(("./", "../"))
+
+    def flush_item() -> None:
+        nonlocal item_buf
+        if item_buf and not is_same_repo_item(item_buf):
+            out.extend(item_buf)
+        item_buf = []
+
+    for line in lines:
+        stripped = line.strip()
+        if not in_deps:
+            out.append(line)
+            if stripped == "dependencies:" and len(line) - len(line.lstrip(" ")) == 0:
+                in_deps = True
+                deps_indent = 0
+            continue
+        if not stripped or stripped.startswith("#"):
+            if item_buf:
+                item_buf.append(line)
+            else:
+                out.append(line)
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent <= deps_indent:
+            flush_item()
+            in_deps = False
+            in_apm = False
+            out.append(line)
+            continue
+        if not in_apm:
+            if deps_child_indent is None:
+                deps_child_indent = indent
+            if indent == deps_child_indent and stripped == "apm:":
+                in_apm = True
+                apm_indent = indent
+            out.append(line)
+            continue
+        if indent <= apm_indent:
+            flush_item()
+            in_apm = False
+            out.append(line)
+            continue
+        if item_indent is None and stripped.startswith("- "):
+            item_indent = indent
+        if item_indent is not None and indent == item_indent and stripped.startswith("- "):
+            flush_item()
+            item_buf = [line]
+            continue
+        if item_buf:
+            item_buf.append(line)
+        else:
+            out.append(line)
+    flush_item()
+    return "".join(out)
+
+
 def run_apm_crosscheck(apm_text: str) -> str:
     """Run `apm lock` + `apm outdated --format json` in an isolated temp dir."""
     apm_bin = shutil.which("apm")
@@ -646,11 +729,7 @@ def run_apm_crosscheck(apm_text: str) -> str:
         tmp_home.mkdir()
         proj = tmp_root / "catalog"
         proj.mkdir()
-        (proj / "apm.yml").write_text(apm_text, encoding="utf-8")
-        for subdir in ("skills", "plugins"):
-            src = ROOT / subdir
-            if src.is_dir():
-                shutil.copytree(src, proj / subdir)
+        (proj / "apm.yml").write_text(_crosscheck_manifest_text(apm_text), encoding="utf-8")
 
         env = {
             k: v

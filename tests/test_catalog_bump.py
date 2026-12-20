@@ -54,15 +54,23 @@ def _commit(repo: Path, files: dict[str, str], msg: str, symlinks: dict[str, str
 class CatalogParsingTests(unittest.TestCase):
     def test_repo_files_match_1_to_1(self) -> None:
         sources = cb.load_catalog_sources(ROOT / "catalog-sources.toml")
-        entries = cb.parse_apm_yml((ROOT / "apm.yml").read_text(encoding="utf-8"))
+        entries = cb.parse_apm_yml((ROOT / "catalog" / "apm.yml").read_text(encoding="utf-8"))
         matched = cb.match_catalog_entries(sources, entries)
         self.assertEqual(len(matched), 10)
-        names = [s.name for s, _ in matched]
-        self.assertIn("clangd-lsp", names)
-        self.assertIn("tokeneconomizer", names)
+        by_name = {s.name: s for s, _ in matched}
+        self.assertIn("clangd-lsp", by_name)
+        self.assertEqual((by_name["tokeneconomizer"].track, by_name["tokeneconomizer"].branch), ("branch", "main"))
+
+    def test_crosscheck_strips_same_repo_deps(self) -> None:
+        text = (ROOT / "catalog" / "apm.yml").read_text(encoding="utf-8")
+        stripped = cb._crosscheck_manifest_text(text)
+        self.assertNotIn("git: parent", stripped)
+        self.assertNotIn("plugins/fleet-agents", stripped)
+        self.assertIn("openai/codex-plugin-cc", stripped)
+        self.assertIn("OPENCODE_BROWSER_AUTO_UPDATE", stripped)
 
     def test_rewrite_preserves_formatting_and_targets(self) -> None:
-        original = (ROOT / "apm.yml").read_text(encoding="utf-8")
+        original = (ROOT / "catalog" / "apm.yml").read_text(encoding="utf-8")
         entries = cb.parse_apm_yml(original)
         codex = next(e for e in entries if e.repo == "openai/codex-plugin-cc")
         clangd = next(e for e in entries if e.repo == "anthropics/claude-plugins-official" and e.path == "plugins/clangd-lsp")
@@ -77,7 +85,9 @@ class CatalogParsingTests(unittest.TestCase):
         )
         self.assertIn(f"      ref: {new_a}\n      targets: [claude]\n", updated)
         self.assertIn(f"anthropics/claude-plugins-official/plugins/clangd-lsp#{new_b}\n", updated)
-        self.assertIn("    - path: ./plugins/fleet-agents\n      targets: [claude]\n", updated)
+        self.assertIn("    - git: parent\n      path: skills/codeql\n", updated)
+        self.assertIn("    - git: parent\n      path: skills/shipkit\n", updated)
+        self.assertIn("    - path: ../plugins/fleet-agents\n      targets: [claude]\n", updated)
         self.assertIn('OPENCODE_BROWSER_AUTO_UPDATE: "off"\n', updated)
 
     def test_rejects_short_sha(self) -> None:
@@ -92,7 +102,7 @@ class CatalogParsingTests(unittest.TestCase):
 
     def test_rejects_mismatch(self) -> None:
         sources = cb.load_catalog_sources(ROOT / "catalog-sources.toml")
-        entries = cb.parse_apm_yml((ROOT / "apm.yml").read_text(encoding="utf-8"))
+        entries = cb.parse_apm_yml((ROOT / "catalog" / "apm.yml").read_text(encoding="utf-8"))
         with self.assertRaises(cb.CatalogError):
             cb.match_catalog_entries(sources, entries[:-1])
 
