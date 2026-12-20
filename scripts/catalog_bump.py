@@ -1,0 +1,878 @@
+#!/usr/bin/env python3
+"""Bump pinned GitHub plugin commits in apm.yml with a fail-closed diff guard.
+
+Commands:
+  check   Validate apm.yml against catalog-sources.toml offline.
+  update  Resolve each plugin's tracked branch or latest GitHub release tag,
+          inspect upstream diffs for security-sensitive changes, optionally
+          rewrite apm.yml, and run apm lock + apm outdated --format json
+          strictly as an informational cross-check.
+
+Standard library only. Upstream git fetches are anonymous over HTTPS; optional
+GH_TOKEN or GITHUB_TOKEN is sent only to api.github.com for release lookups and
+is never printed or logged.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+APM_FILE = ROOT / "apm.yml"
+CATALOG_SOURCES_FILE = ROOT / "catalog-sources.toml"
+
+SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+GITHUB_URL_RE = re.compile(
+    r"^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$"
+)
+PLUGIN_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+SENSITIVE_DIRS = frozenset({"hooks", "scripts", "bin", "workflows", "monitors"})
+SENSITIVE_FILENAMES = frozenset({".mcp.json", "mcp_config.json", "mcp.json", "hooks.json"})
+SENSITIVE_MANIFEST_KEYS = frozenset(
+    {"hooks", "mcpServers", "lspServers", "userConfig", "workflows"}
+)
+SPECIAL_GIT_MODES = frozenset({"120000", "160000"})
+FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z_][\w-]*):(?:\s*(.*))?$")
+HOOKS_KEY_RE = re.compile(r"^[ \t]*hooks[ \t]*:", re.MULTILINE)
+
+
+class CatalogError(Exception):
+    """Raised when catalog validation or upstream resolution fails closed."""
+
+
+@dataclass(frozen=True)
+class PluginSource:
+    name: str
+    repo: str
+    path: str
+    track: str
+    branch: str | None = None
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return (self.repo, self.path)
+
+
+@dataclass(frozen=True)
+class ApmEntry:
+    kind: str  # "shorthand" or "git"
+    repo: str
+    path: str
+    ref: str
+    ref_line_idx: int
+
+
+@dataclass(frozen=True)
+class DiffEntry:
+    old_mode: str
+    new_mode: str
+    status: str
+    path: str
+
+
+@dataclass(frozen=True)
+class BumpOutcome:
+    source: PluginSource
+    old_sha: str
+    new_sha: str
+    resolved_ref: str
+    status: str  # "unchanged", "bumped", "ahead-of-tag"
+    blocked_reasons: tuple[str, ...] = ()
+    error: str | None = None
+
+
+def git(
+    *args: str,
+    cwd: Path | None = None,
+    check: bool = True,
+    text: bool = True,
+) -> subprocess.CompletedProcess:
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    return subprocess.run(
+        ["git", "-c", "credential.helper=", *args],
+        cwd=cwd,
+        env=env,
+        check=check,
+        capture_output=True,
+        text=text,
+    )
+
+
+def normalize_subpath(raw: str | None) -> str:
+    if raw is None or raw == "":
+        return ""
+    value = raw.strip().strip("'\"")
+    if value.startswith("/") or "\\" in value:
+        raise CatalogError(f"invalid plugin subpath {raw!r}")
+    parts = [p for p in value.split("/") if p]
+    if any(p in {".", ".."} for p in parts):
+        raise CatalogError(f"invalid plugin subpath {raw!r}")
+    return "/".join(parts)
+
+
+def load_catalog_sources(path: Path = CATALOG_SOURCES_FILE) -> list[PluginSource]:
+    with path.open("rb") as fh:
+        data = tomllib.load(fh)
+    raw_plugins = data.get("plugin")
+    if not isinstance(raw_plugins, list) or not raw_plugins:
+        raise CatalogError(f"{path} must contain at least one [[plugin]] entry")
+
+    sources: list[PluginSource] = []
+    seen_names: set[str] = set()
+    seen_keys: set[tuple[str, str]] = set()
+    for entry in raw_plugins:
+        if not isinstance(entry, dict):
+            raise CatalogError("each [[plugin]] entry must be a table")
+        name = entry.get("name")
+        repo = entry.get("repo")
+        track = entry.get("track")
+        branch = entry.get("branch")
+        subpath = normalize_subpath(entry.get("path"))
+
+        if not isinstance(name, str) or not PLUGIN_NAME_RE.match(name):
+            raise CatalogError(f"invalid plugin name {name!r}")
+        if not isinstance(repo, str) or not REPO_RE.match(repo):
+            raise CatalogError(f"plugin {name!r}: invalid repo {repo!r}")
+        if track not in {"tag", "branch"}:
+            raise CatalogError(f"plugin {name!r}: track must be 'tag' or 'branch', got {track!r}")
+        if track == "branch":
+            if not isinstance(branch, str) or not branch.strip():
+                raise CatalogError(f"plugin {name!r}: track='branch' requires a non-empty branch")
+            branch = branch.strip()
+        elif branch is not None:
+            raise CatalogError(f"plugin {name!r}: track='tag' must not set branch")
+
+        source = PluginSource(name=name, repo=repo, path=subpath, track=track, branch=branch)
+        if source.name in seen_names:
+            raise CatalogError(f"duplicate plugin name {source.name!r}")
+        if source.key in seen_keys:
+            raise CatalogError(f"duplicate plugin repo/path {source.key!r}")
+        seen_names.add(source.name)
+        seen_keys.add(source.key)
+        sources.append(source)
+    return sources
+
+
+def _strip_yaml_scalar(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        return value[1:-1]
+    # Drop inline YAML comment only when preceded by whitespace.
+    match = re.search(r"\s+#", value)
+    if match:
+        value = value[: match.start()].rstrip()
+    return value
+
+
+def _parse_shorthand_entry(value: str, line_idx: int) -> ApmEntry | None:
+    if value.startswith(("./", "../")):
+        return None
+    if "#" not in value:
+        raise CatalogError(f"apm.yml line {line_idx + 1}: shorthand entry missing #sha: {value!r}")
+    target, ref = value.rsplit("#", 1)
+    if not SHA40_RE.match(ref):
+        raise CatalogError(
+            f"apm.yml line {line_idx + 1}: pin must be a full 40-hex commit SHA, got {ref!r}"
+        )
+    parts = target.split("/")
+    if len(parts) < 2:
+        raise CatalogError(f"apm.yml line {line_idx + 1}: invalid shorthand repo {target!r}")
+    repo = f"{parts[0]}/{parts[1]}"
+    if not REPO_RE.match(repo):
+        raise CatalogError(f"apm.yml line {line_idx + 1}: invalid repo {repo!r}")
+    subpath = normalize_subpath("/".join(parts[2:]))
+    return ApmEntry(kind="shorthand", repo=repo, path=subpath, ref=ref, ref_line_idx=line_idx)
+
+
+def _finalize_git_block(block: dict[str, tuple[str, int]], start_line: int) -> ApmEntry | None:
+    if "git" not in block:
+        if "path" in block:
+            raw_path = block["path"][0]
+            if raw_path.startswith(("./", "../")):
+                return None
+        raise CatalogError(f"apm.yml line {start_line + 1}: mapping entry has no 'git:' URL")
+    git_url = block["git"][0]
+    match = GITHUB_URL_RE.match(git_url)
+    if not match:
+        raise CatalogError(f"apm.yml line {start_line + 1}: unsupported git URL {git_url!r}")
+    repo = match.group(1)
+    subpath = normalize_subpath(block["path"][0]) if "path" in block else ""
+    if "ref" not in block:
+        raise CatalogError(f"apm.yml line {start_line + 1}: git entry for {repo} missing 'ref:'")
+    ref, ref_line_idx = block["ref"]
+    if not SHA40_RE.match(ref):
+        raise CatalogError(
+            f"apm.yml line {ref_line_idx + 1}: pin must be a full 40-hex commit SHA, got {ref!r}"
+        )
+    return ApmEntry(kind="git", repo=repo, path=subpath, ref=ref, ref_line_idx=ref_line_idx)
+
+
+def parse_apm_yml(text: str) -> list[ApmEntry]:
+    """Extract remote GitHub entries from dependencies.apm in apm.yml."""
+    lines = text.splitlines()
+    in_deps = False
+    deps_indent = -1
+    in_apm = False
+    apm_indent = -1
+    item_indent: int | None = None
+
+    entries: list[ApmEntry] = []
+    current_block: dict[str, tuple[str, int]] | None = None
+    current_block_start = -1
+
+    def flush_block() -> None:
+        nonlocal current_block, current_block_start
+        if current_block is not None:
+            parsed = _finalize_git_block(current_block, current_block_start)
+            if parsed is not None:
+                entries.append(parsed)
+            current_block = None
+            current_block_start = -1
+
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if "\t" in line[:indent]:
+            raise CatalogError(f"apm.yml line {idx + 1}: tab indentation is not supported")
+
+        if not in_deps:
+            if indent == 0 and stripped == "dependencies:":
+                in_deps = True
+                deps_indent = indent
+            continue
+
+        if indent <= deps_indent:
+            flush_block()
+            break
+
+        if not in_apm:
+            if stripped == "apm:":
+                in_apm = True
+                apm_indent = indent
+            continue
+
+        if indent <= apm_indent:
+            flush_block()
+            in_apm = False
+            continue
+
+        if item_indent is None and stripped.startswith("- "):
+            item_indent = indent
+
+        if item_indent is not None and indent == item_indent and stripped.startswith("- "):
+            flush_block()
+            rest = stripped[2:].strip()
+            kv_match = re.match(r"^([A-Za-z_][\w-]*):(.*)$", rest)
+            if kv_match:
+                key = kv_match.group(1)
+                val = _strip_yaml_scalar(kv_match.group(2))
+                current_block = {key: (val, idx)}
+                current_block_start = idx
+            else:
+                val = _strip_yaml_scalar(rest)
+                parsed = _parse_shorthand_entry(val, idx)
+                if parsed is not None:
+                    entries.append(parsed)
+            continue
+
+        if current_block is not None and item_indent is not None and indent > item_indent:
+            kv_match = re.match(r"^([A-Za-z_][\w-]*):(.*)$", stripped)
+            if not kv_match:
+                raise CatalogError(f"apm.yml line {idx + 1}: unsupported mapping line {stripped!r}")
+            key = kv_match.group(1)
+            val = _strip_yaml_scalar(kv_match.group(2))
+            if key in current_block:
+                raise CatalogError(f"apm.yml line {idx + 1}: duplicate key {key!r}")
+            current_block[key] = (val, idx)
+            continue
+
+        raise CatalogError(f"apm.yml line {idx + 1}: unexpected line in dependencies.apm: {line!r}")
+
+    flush_block()
+    if not in_deps:
+        raise CatalogError("apm.yml is missing top-level 'dependencies:' section")
+    if not entries:
+        raise CatalogError("apm.yml contains no remote dependencies.apm entries")
+    return entries
+
+
+def match_catalog_entries(
+    sources: list[PluginSource],
+    entries: list[ApmEntry],
+) -> list[tuple[PluginSource, ApmEntry]]:
+    """Require an exact 1-to-1 match between catalog-sources.toml and apm.yml."""
+    entry_map: dict[tuple[str, str], ApmEntry] = {}
+    for entry in entries:
+        key = (entry.repo, entry.path)
+        if key in entry_map:
+            raise CatalogError(f"apm.yml contains duplicate entry for {key!r}")
+        entry_map[key] = entry
+
+    source_keys = {s.key for s in sources}
+    entry_keys = set(entry_map)
+    missing = sorted(source_keys - entry_keys)
+    extra = sorted(entry_keys - source_keys)
+    if missing or extra:
+        details = []
+        if missing:
+            details.append(f"missing in apm.yml: {missing}")
+        if extra:
+            details.append(f"untracked in catalog-sources.toml: {extra}")
+        raise CatalogError("catalog mismatch: " + "; ".join(details))
+    return [(source, entry_map[source.key]) for source in sources]
+
+
+def rewrite_apm_yml_refs(text: str, updates: dict[int, tuple[str, str]]) -> str:
+    """Replace only the 40-hex commit SHA on each targeted line."""
+    if not updates:
+        return text
+    lines = text.splitlines(keepends=True)
+    for line_idx, (old_sha, new_sha) in updates.items():
+        if not SHA40_RE.match(old_sha) or not SHA40_RE.match(new_sha):
+            raise CatalogError(f"refusing to write non-40-hex SHA: {old_sha!r} -> {new_sha!r}")
+        line = lines[line_idx]
+        count = line.count(old_sha)
+        if count != 1:
+            raise CatalogError(
+                f"apm.yml line {line_idx + 1}: expected exactly 1 occurrence of {old_sha}, found {count}"
+            )
+        lines[line_idx] = line.replace(old_sha, new_sha, 1)
+    return "".join(lines)
+
+
+def classify_commit_title(old_names: set[str], new_names: set[str], bumped_count: int) -> str:
+    """Return a conventional commit title matching semantic-release rules."""
+    removed = sorted(old_names - new_names)
+    if removed:
+        return f"feat(catalog)!: remove {', '.join(removed)}"
+    added = sorted(new_names - old_names)
+    if added:
+        return f"feat(catalog): add {', '.join(added)}"
+    if bumped_count > 0:
+        return "fix(catalog): bump pinned plugins"
+    return ""
+
+
+def _github_latest_release_tag(repo: str) -> str:
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "ray-manaloto-skills-catalog-bump",
+    }
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise CatalogError(
+            f"{repo}: GitHub Releases API returned HTTP {exc.code} for releases/latest"
+        ) from None
+    except urllib.error.URLError as exc:
+        raise CatalogError(f"{repo}: GitHub Releases API request failed: {exc.reason}") from None
+    tag_name = payload.get("tag_name") if isinstance(payload, dict) else None
+    if not isinstance(tag_name, str) or not tag_name.strip():
+        raise CatalogError(f"{repo}: releases/latest response missing tag_name")
+    return tag_name.strip()
+
+
+def resolve_plugin_ref(source: PluginSource) -> tuple[str, str]:
+    """Resolve a plugin's tracked branch or latest release tag to (sha40, ref_label)."""
+    remote = f"https://github.com/{source.repo}.git"
+    if source.track == "branch":
+        assert source.branch is not None
+        ref_spec = f"refs/heads/{source.branch}"
+        out = git("ls-remote", remote, ref_spec).stdout.strip()
+        lines = [line.split("\t") for line in out.splitlines() if line.strip()]
+        if len(lines) != 1 or len(lines[0]) != 2 or not SHA40_RE.match(lines[0][0]):
+            raise CatalogError(f"{source.name}: failed to resolve branch {ref_spec!r}")
+        return lines[0][0], source.branch
+
+    tag = _github_latest_release_tag(source.repo)
+    tag_ref = f"refs/tags/{tag}"
+    out = git("ls-remote", remote, tag_ref, f"{tag_ref}^{{}}").stdout.strip()
+    pairs = [line.split("\t") for line in out.splitlines() if line.strip()]
+    if not pairs:
+        raise CatalogError(f"{source.name}: tag {tag!r} not found in {remote}")
+    peeled = [sha for sha, ref in pairs if ref == f"{tag_ref}^{{}}"]
+    direct = [sha for sha, ref in pairs if ref == tag_ref]
+    sha = peeled[0] if peeled else (direct[0] if direct else "")
+    if not SHA40_RE.match(sha):
+        raise CatalogError(f"{source.name}: tag {tag!r} resolved to invalid SHA {sha!r}")
+    return sha, tag
+
+
+def _ensure_repo_commits(cache: dict[str, Path], work_dir: Path, repo: str, shas: set[str]) -> Path:
+    repo_dir = cache.get(repo)
+    if repo_dir is None:
+        safe_name = repo.replace("/", "__")
+        repo_dir = work_dir / safe_name
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        git("init", "-q", str(repo_dir))
+        git("remote", "add", "origin", f"https://github.com/{repo}.git", cwd=repo_dir)
+        cache[repo] = repo_dir
+    git("fetch", "-q", "--filter=blob:none", "origin", *sorted(shas), cwd=repo_dir)
+    return repo_dir
+
+
+def is_ancestor_commit(repo_dir: Path, ancestor: str, descendant: str) -> bool:
+    """Return True iff ancestor is reachable from descendant in repo_dir."""
+    result = git("merge-base", "--is-ancestor", ancestor, descendant, cwd=repo_dir, check=False)
+    if result.returncode == 0:
+        return True
+    if result.returncode == 1:
+        return False
+    raise CatalogError(f"git merge-base failed (rc={result.returncode}): {result.stderr.strip()}")
+
+
+def parse_diff_raw_z(data: bytes) -> list[DiffEntry]:
+    """Parse output of `git diff --raw --no-renames -z`."""
+    if not data:
+        return []
+    tokens = data.split(b"\x00")
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+    if len(tokens) % 2 != 0:
+        raise CatalogError("malformed git diff --raw -z output (odd token count)")
+    entries: list[DiffEntry] = []
+    for i in range(0, len(tokens), 2):
+        meta = tokens[i].decode("utf-8", errors="replace")
+        raw_path = tokens[i + 1]
+        try:
+            path = raw_path.decode("utf-8")
+        except UnicodeDecodeError:
+            raise CatalogError(f"non-UTF-8 path in diff: {raw_path!r}") from None
+        if not meta.startswith(":"):
+            raise CatalogError(f"malformed git diff metadata: {meta!r}")
+        parts = meta[1:].split(" ")
+        if len(parts) != 5:
+            raise CatalogError(f"malformed git diff metadata fields: {meta!r}")
+        old_mode, new_mode, _old_oid, _new_oid, status = parts
+        entries.append(DiffEntry(old_mode=old_mode, new_mode=new_mode, status=status, path=path))
+    return entries
+
+
+def _read_git_blob(repo_dir: Path, commit: str, path: str) -> bytes:
+    proc = git("show", f"{commit}:{path}", cwd=repo_dir, text=False)
+    return proc.stdout
+
+
+def _check_manifest_change(
+    repo_dir: Path,
+    old_sha: str,
+    new_sha: str,
+    entry: DiffEntry,
+) -> list[str]:
+    def load_manifest(commit: str) -> dict:
+        raw = _read_git_blob(repo_dir, commit, entry.path)
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise CatalogError(f"{entry.path}: manifest root is not a JSON object")
+        return parsed
+
+    try:
+        old_obj = {} if entry.status == "A" else load_manifest(old_sha)
+        new_obj = {} if entry.status == "D" else load_manifest(new_sha)
+    except (CatalogError, subprocess.CalledProcessError, UnicodeDecodeError, ValueError) as exc:
+        return [f"unreadable or invalid manifest {entry.path}: {exc}"]
+
+    reasons: list[str] = []
+    for key in sorted(SENSITIVE_MANIFEST_KEYS):
+        if (key in old_obj) != (key in new_obj) or old_obj.get(key) != new_obj.get(key):
+            reasons.append(f"manifest sensitive field {key!r} changed in {entry.path}")
+    return reasons
+
+
+def _frontmatter_has_hooks(text: str, path: str) -> str | None:
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return f"{path}: missing YAML frontmatter"
+    for line in lines[1:]:
+        if line.strip() == "---":
+            return None
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if HOOKS_KEY_RE.match(line):
+            return f"{path}: YAML frontmatter contains 'hooks:'"
+        if line[0] not in (" ", "\t") and not FRONTMATTER_KEY_RE.match(line):
+            return f"{path}: unparseable frontmatter line {line!r}"
+    return f"{path}: unclosed YAML frontmatter"
+
+
+def _check_skill_md_change(
+    repo_dir: Path,
+    old_sha: str,
+    new_sha: str,
+    entry: DiffEntry,
+) -> list[str]:
+    reasons: list[str] = []
+    checks = []
+    if entry.status != "A":
+        checks.append(("old", old_sha))
+    if entry.status != "D":
+        checks.append(("new", new_sha))
+    for label, commit in checks:
+        try:
+            text = _read_git_blob(repo_dir, commit, entry.path).decode("utf-8")
+        except (CatalogError, subprocess.CalledProcessError, UnicodeDecodeError) as exc:
+            reasons.append(f"{entry.path} ({label}): unreadable ({exc})")
+            continue
+        issue = _frontmatter_has_hooks(text, f"{entry.path} ({label})")
+        if issue:
+            reasons.append(issue)
+    return reasons
+
+
+def evaluate_diff_entries(
+    repo_dir: Path,
+    old_sha: str,
+    new_sha: str,
+    subpath: str,
+    entries: list[DiffEntry],
+) -> list[str]:
+    """Return blocking reasons if any diff entry violates the auto-merge guard."""
+    reasons: list[str] = []
+    prefix = f"{subpath}/" if subpath else ""
+    for entry in entries:
+        if entry.old_mode in SPECIAL_GIT_MODES or entry.new_mode in SPECIAL_GIT_MODES:
+            reasons.append(
+                f"special git mode ({entry.old_mode}->{entry.new_mode}) in {entry.path}"
+            )
+            continue
+
+        rel_path = entry.path
+        if prefix:
+            if not rel_path.startswith(prefix):
+                continue
+            rel_path = rel_path[len(prefix) :]
+
+        parts = rel_path.split("/")
+        lowered_parts = {p.lower() for p in parts}
+        hit_dirs = sorted(lowered_parts & SENSITIVE_DIRS)
+        if hit_dirs:
+            reasons.append(f"sensitive directory {hit_dirs} touched: {entry.path}")
+            continue
+
+        basename = parts[-1]
+        lower_base = basename.lower()
+        if lower_base in SENSITIVE_FILENAMES or lower_base.endswith(".mcp.json"):
+            reasons.append(f"sensitive MCP/hooks file touched: {entry.path}")
+            continue
+
+        if lower_base == "plugin.json":
+            reasons.extend(_check_manifest_change(repo_dir, old_sha, new_sha, entry))
+            continue
+
+        if basename == "SKILL.md":
+            reasons.extend(_check_skill_md_change(repo_dir, old_sha, new_sha, entry))
+    return reasons
+
+
+def inspect_plugin_diff(
+    repo_dir: Path,
+    old_sha: str,
+    new_sha: str,
+    subpath: str,
+) -> list[str]:
+    """Diff old_sha..new_sha (scoped to subpath) and fail closed on any error."""
+    try:
+        args = ["diff", "--raw", "--no-renames", "-z", old_sha, new_sha]
+        if subpath:
+            args.extend(["--", subpath])
+        proc = git(*args, cwd=repo_dir, text=False)
+        entries = parse_diff_raw_z(proc.stdout)
+        return evaluate_diff_entries(repo_dir, old_sha, new_sha, subpath, entries)
+    except (CatalogError, subprocess.CalledProcessError, OSError, ValueError) as exc:
+        return [f"diff guard failed closed: {exc}"]
+
+
+def run_apm_crosscheck(apm_text: str) -> str:
+    """Run `apm lock` + `apm outdated --format json` in an isolated temp dir."""
+    apm_bin = shutil.which("apm")
+    if not apm_bin:
+        return "skipped (`apm` binary not found on PATH)"
+
+    with tempfile.TemporaryDirectory(prefix="catalog-apm-xcheck-") as tmp:
+        tmp_root = Path(tmp)
+        tmp_home = tmp_root / "home"
+        tmp_home.mkdir()
+        proj = tmp_root / "catalog"
+        proj.mkdir()
+        (proj / "apm.yml").write_text(apm_text, encoding="utf-8")
+        for subdir in ("skills", "plugins"):
+            src = ROOT / subdir
+            if src.is_dir():
+                shutil.copytree(src, proj / subdir)
+
+        env = {
+            **os.environ,
+            "HOME": str(tmp_home),
+            "XDG_CONFIG_HOME": str(tmp_home / ".config"),
+            "CLAUDE_CONFIG_DIR": str(tmp_home / ".claude"),
+            "NO_COLOR": "1",
+        }
+        lock_proc = subprocess.run(
+            [apm_bin, "lock"],
+            cwd=proj,
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        if lock_proc.returncode != 0:
+            detail = (lock_proc.stderr or lock_proc.stdout).strip()[:1000]
+            return f"`apm lock` exited {lock_proc.returncode}:\n\n```\n{detail}\n```"
+
+        outdated_proc = subprocess.run(
+            [apm_bin, "outdated", "--format", "json"],
+            cwd=proj,
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        output = (outdated_proc.stdout or outdated_proc.stderr).strip()
+        if len(output) > 4000:
+            output = output[:4000] + "\n... (truncated)"
+        return (
+            f"`apm lock` exited 0; `apm outdated --format json` exited {outdated_proc.returncode}:\n\n"
+            f"```json\n{output}\n```"
+        )
+
+
+def format_summary(
+    outcomes: list[BumpOutcome],
+    auto_merge: bool,
+    apm_crosscheck: str | None,
+) -> str:
+    lines = ["## Upstream catalog pin check", ""]
+    for outcome in outcomes:
+        s = outcome.source
+        if outcome.error:
+            lines.append(f"- **{s.name}** (`{s.repo}`): ERROR — {outcome.error}")
+        elif outcome.status == "unchanged":
+            lines.append(
+                f"- **{s.name}** (`{s.repo}`, `{s.track}:{outcome.resolved_ref}`): "
+                f"`{outcome.old_sha[:7]}` (unchanged)"
+            )
+        elif outcome.status == "ahead-of-tag":
+            lines.append(
+                f"- **{s.name}** (`{s.repo}`, `tag:{outcome.resolved_ref}`): "
+                f"keeping `{outcome.old_sha[:7]}` — ahead of latest tag "
+                f"`{outcome.resolved_ref}` (`{outcome.new_sha[:7]}`); no downgrade"
+            )
+        else:
+            compare = f"https://github.com/{s.repo}/compare/{outcome.old_sha}...{outcome.new_sha}"
+            tag_info = f"`{s.track}:{outcome.resolved_ref}`"
+            lines.append(
+                f"- **{s.name}** (`{s.repo}`, {tag_info}): "
+                f"[`{outcome.old_sha[:7]}...{outcome.new_sha[:7]}`]({compare})"
+            )
+            if outcome.blocked_reasons:
+                lines.append("  - **Auto-merge blocked:**")
+                for reason in outcome.blocked_reasons:
+                    lines.append(f"    - {reason}")
+
+    bumped = [o for o in outcomes if o.status == "bumped"]
+    if bumped and not auto_merge:
+        lines += [
+            "",
+            (
+                "**Needs review:** auto-merge is off because the fail-closed diff guard "
+                "flagged one or more changes or encountered an error."
+            ),
+        ]
+    elif bumped and auto_merge:
+        lines += [
+            "",
+            "All changed paths passed the fail-closed diff guard; auto-merge allowed.",
+        ]
+
+    if apm_crosscheck is not None:
+        lines += [
+            "",
+            "## APM cross-check (informational only)",
+            "",
+            apm_crosscheck,
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def cmd_check(apm_file: Path, sources_file: Path) -> None:
+    sources = load_catalog_sources(sources_file)
+    entries = parse_apm_yml(apm_file.read_text(encoding="utf-8"))
+    matched = match_catalog_entries(sources, entries)
+    print(f"ok: {len(matched)} catalog plugins verified")
+
+
+def cmd_update(
+    apm_file: Path,
+    sources_file: Path,
+    dry_run: bool,
+    summary_path: Path | None,
+    auto_merge_flag: Path | None,
+    title_file: Path | None,
+    skip_apm_crosscheck: bool,
+) -> int:
+    sources = load_catalog_sources(sources_file)
+    original_text = apm_file.read_text(encoding="utf-8")
+    entries = parse_apm_yml(original_text)
+    matched = match_catalog_entries(sources, entries)
+
+    outcomes: list[BumpOutcome] = []
+    updates: dict[int, tuple[str, str]] = {}
+    any_error = False
+    any_blocked = False
+
+    with tempfile.TemporaryDirectory(prefix="catalog-bump-git-") as tmp:
+        work_dir = Path(tmp)
+        repo_cache: dict[str, Path] = {}
+        for source, entry in matched:
+            try:
+                resolved_sha, ref_label = resolve_plugin_ref(source)
+            except (CatalogError, subprocess.CalledProcessError, OSError, ValueError) as exc:
+                any_error = True
+                any_blocked = True
+                outcomes.append(
+                    BumpOutcome(
+                        source=source,
+                        old_sha=entry.ref,
+                        new_sha=entry.ref,
+                        resolved_ref=source.branch or "latest",
+                        status="unchanged",
+                        error=str(exc),
+                    )
+                )
+                continue
+
+            if resolved_sha == entry.ref:
+                outcomes.append(
+                    BumpOutcome(
+                        source=source,
+                        old_sha=entry.ref,
+                        new_sha=resolved_sha,
+                        resolved_ref=ref_label,
+                        status="unchanged",
+                    )
+                )
+                continue
+
+            try:
+                repo_dir = _ensure_repo_commits(
+                    repo_cache, work_dir, source.repo, {entry.ref, resolved_sha}
+                )
+                if source.track == "tag" and is_ancestor_commit(repo_dir, resolved_sha, entry.ref):
+                    outcomes.append(
+                        BumpOutcome(
+                            source=source,
+                            old_sha=entry.ref,
+                            new_sha=resolved_sha,
+                            resolved_ref=ref_label,
+                            status="ahead-of-tag",
+                        )
+                    )
+                    continue
+                blocked = inspect_plugin_diff(repo_dir, entry.ref, resolved_sha, source.path)
+            except (CatalogError, subprocess.CalledProcessError, OSError, ValueError) as exc:
+                blocked = [f"failed to fetch or inspect upstream diff: {exc}"]
+
+            if blocked:
+                any_blocked = True
+            updates[entry.ref_line_idx] = (entry.ref, resolved_sha)
+            outcomes.append(
+                BumpOutcome(
+                    source=source,
+                    old_sha=entry.ref,
+                    new_sha=resolved_sha,
+                    resolved_ref=ref_label,
+                    status="bumped",
+                    blocked_reasons=tuple(blocked),
+                )
+            )
+
+    updated_text = rewrite_apm_yml_refs(original_text, updates)
+    if not dry_run and updates:
+        apm_file.write_text(updated_text, encoding="utf-8")
+
+    bumped_count = sum(1 for o in outcomes if o.status == "bumped")
+    auto_merge = bumped_count > 0 and not any_blocked and not any_error
+    names = {s.name for s in sources}
+    title = classify_commit_title(names, names, bumped_count)
+
+    crosscheck = None if skip_apm_crosscheck else run_apm_crosscheck(updated_text)
+    if summary_path:
+        summary_path.write_text(format_summary(outcomes, auto_merge, crosscheck), encoding="utf-8")
+    if auto_merge_flag:
+        auto_merge_flag.write_text("true\n" if auto_merge else "false\n", encoding="utf-8")
+    if title_file:
+        title_file.write_text(f"{title}\n" if title else "", encoding="utf-8")
+
+    if any_error:
+        print("error: one or more upstream plugin lookups failed", file=sys.stderr)
+        return 1
+    print(f"ok: checked {len(matched)} plugins, bumped {bumped_count}, auto-merge={str(auto_merge).lower()}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    check = sub.add_parser("check")
+    check.add_argument("--apm-file", type=Path, default=APM_FILE)
+    check.add_argument("--sources-file", type=Path, default=CATALOG_SOURCES_FILE)
+
+    update = sub.add_parser("update")
+    update.add_argument("--apm-file", type=Path, default=APM_FILE)
+    update.add_argument("--sources-file", type=Path, default=CATALOG_SOURCES_FILE)
+    update.add_argument("--dry-run", action="store_true")
+    update.add_argument("--summary", type=Path)
+    update.add_argument("--auto-merge-flag", type=Path)
+    update.add_argument("--title-file", type=Path)
+    update.add_argument("--skip-apm-crosscheck", action="store_true")
+
+    args = parser.parse_args()
+    try:
+        if args.command == "check":
+            cmd_check(args.apm_file, args.sources_file)
+            return 0
+        return cmd_update(
+            apm_file=args.apm_file,
+            sources_file=args.sources_file,
+            dry_run=args.dry_run,
+            summary_path=args.summary,
+            auto_merge_flag=args.auto_merge_flag,
+            title_file=args.title_file,
+            skip_apm_crosscheck=args.skip_apm_crosscheck,
+        )
+    except (CatalogError, subprocess.CalledProcessError) as exc:
+        detail = getattr(exc, "stderr", None)
+        print(f"error: {exc}" + (f"\n{detail}" if detail else ""), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

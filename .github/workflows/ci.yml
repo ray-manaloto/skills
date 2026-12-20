@@ -30,3 +30,7 @@ jobs:
           persist-credentials: false
       - name: Verify the mirror against the locked upstream commits
         run: python3 scripts/skills.py check --upstream
+      - name: Verify catalog manifest and pin sources
+        run: python3 scripts/catalog_bump.py check
+      - name: Run catalog bump unit tests
+        run: python3 -m unittest discover -s tests -v

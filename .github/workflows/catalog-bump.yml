@@ -1,0 +1,101 @@
+name: Bump catalog pins
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+concurrency:
+  group: catalog-bump
+  cancel-in-progress: false
+permissions: {}
+defaults:
+  run:
+    shell: bash
+env:
+  BUMP_BRANCH: catalog/bump
+jobs:
+  bump:
+    name: Bump catalog
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read # for checkout; the App token below pushes and opens the PR
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install mise
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: 2026.12.14
+
+      # Reuse the repository's existing GitHub App (same credentials as sync.yml).
+      # Its token is limited to this repository's contents and pull requests,
+      # and its pull requests start CI.
+      - name: Mint a GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.SYNC_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Resolve upstream plugin pins and inspect diffs
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: >-
+          python3 scripts/catalog_bump.py update
+          --summary "${RUNNER_TEMP}/summary.md"
+          --auto-merge-flag "${RUNNER_TEMP}/auto-merge"
+          --title-file "${RUNNER_TEMP}/title"
+
+      - name: Validate updated catalog manifest
+        run: python3 scripts/catalog_bump.py check
+
+      - name: Open or refresh the catalog bump pull request
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: |
+          pr="$(gh pr list --head "${BUMP_BRANCH}" --state open --json number --jq '.[0].number')"
+          if [[ -z "$(git status --porcelain)" ]]; then
+            echo "Catalog pins unchanged."
+            if [[ -n "${pr}" ]]; then
+              gh pr close "${pr}" --delete-branch --comment "main already matches upstream."
+            fi
+            exit 0
+          fi
+          title="$(cat "${RUNNER_TEMP}/title")"
+          auto_merge="$(cat "${RUNNER_TEMP}/auto-merge")"
+          {
+            echo "Automated bump of pinned catalog plugins in \`apm.yml\`."
+            echo
+            cat "${RUNNER_TEMP}/summary.md"
+          } > "${RUNNER_TEMP}/body.md"
+          gh auth setup-git
+          bot_id="$(gh api "/users/${APP_SLUG}%5Bbot%5D" --jq .id)"
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com"
+          git fetch origin "${BUMP_BRANCH}" 2>/dev/null || true
+          git switch --create "${BUMP_BRANCH}"
+          git add apm.yml
+          git commit --quiet --message "${title}"
+          if [[ -n "${pr}" && "${auto_merge}" != "true" ]]; then
+            # Turn auto-merge off before new commits can satisfy the checks.
+            gh pr merge "${pr}" --disable-auto || true
+          fi
+          git push --force-with-lease origin "${BUMP_BRANCH}"
+          if [[ -n "${pr}" ]]; then
+            gh pr edit "${pr}" --title "${title}" --body-file "${RUNNER_TEMP}/body.md"
+          else
+            gh pr create --head "${BUMP_BRANCH}" --base main \
+              --title "${title}" --body-file "${RUNNER_TEMP}/body.md"
+          fi
+          # Only changes that pass the fail-closed diff guard merge automatically.
+          if [[ "${auto_merge}" == "true" ]]; then
+            gh pr merge "${BUMP_BRANCH}" --auto --squash
+          fi
