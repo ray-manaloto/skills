@@ -516,12 +516,13 @@ class CatalogParsingTests(unittest.TestCase):
         self.assertIn("verify_bot_owned_tip", step_script)
 
         cases = (
-            ("fresh_branch", False, "", "ok"),
-            ("unowned_human_branch", True, "", "refuse"),
-            ("orphan_bot_branch_recovery", True, "", "recover"),
-            ("open_pr_with_maintainer_commit", True, "7", "refuse_pr"),
+            ("fresh_branch", False, "", "ok", False),
+            ("unowned_human_branch", True, "", "refuse", False),
+            ("orphan_bot_branch_recovery", True, "", "recover", False),
+            ("open_pr_with_maintainer_commit", True, "7", "refuse_pr", False),
+            ("unchanged_open_pr_with_maintainer_commit", True, "7", "refuse_close", True),
         )
-        for name, existing_remote, pr_num, expect in cases:
+        for name, existing_remote, pr_num, expect, clean_manifest in cases:
             with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 origin = tmp_path / "origin.git"
@@ -547,11 +548,13 @@ class CatalogParsingTests(unittest.TestCase):
                         (work / "catalog" / "apm.yml").write_text("v1.5\n", encoding="utf-8")
                         _git(work, "add", "--", "catalog/apm.yml")
                         _git(work, "commit", "-q", "-m", "bot bump")
+                        tip_sha = _git(work, "rev-parse", "HEAD")
                         compare_payload = json.dumps(
                             {
                                 "ahead_by": 1,
                                 "commits": [
                                     {
+                                        "sha": tip_sha,
                                         "parents": [{"sha": "0" * 40}],
                                         "author": {"type": "Bot", "login": "sync-app[bot]"},
                                         "committer": {"type": "Bot", "login": "sync-app[bot]"},
@@ -563,18 +566,20 @@ class CatalogParsingTests(unittest.TestCase):
                                 ],
                             }
                         )
-                    elif expect == "refuse_pr":
+                    elif expect in ("refuse_pr", "refuse_close"):
                         (work / "catalog" / "apm.yml").write_text("v1.5\n", encoding="utf-8")
                         _git(work, "add", "--", "catalog/apm.yml")
                         _git(work, "commit", "-q", "-m", "bot bump")
                         (work / "catalog" / "apm.yml").write_text("v1.6\n", encoding="utf-8")
                         _git(work, "add", "--", "catalog/apm.yml")
                         _git(work, "commit", "-q", "-m", "maintainer tweak")
+                        tip_sha = _git(work, "rev-parse", "HEAD")
                         compare_payload = json.dumps(
                             {
                                 "ahead_by": 2,
                                 "commits": [
                                     {
+                                        "sha": "1" * 40,
                                         "parents": [{"sha": "0" * 40}],
                                         "author": {"type": "Bot", "login": "sync-app[bot]"},
                                         "committer": {"type": "Bot", "login": "sync-app[bot]"},
@@ -584,6 +589,7 @@ class CatalogParsingTests(unittest.TestCase):
                                         },
                                     },
                                     {
+                                        "sha": tip_sha,
                                         "parents": [{"sha": "1" * 40}],
                                         "author": {"type": "User", "login": "maintainer"},
                                         "committer": {"type": "User", "login": "maintainer"},
@@ -604,8 +610,9 @@ class CatalogParsingTests(unittest.TestCase):
                     _git(work, "checkout", "-q", "main")
                     _git(work, "branch", "-D", "catalog/bump")
 
-                # Dirty catalog/apm.yml to simulate cmd_update bumping a pin.
-                (work / "catalog" / "apm.yml").write_text("v2\n", encoding="utf-8")
+                if not clean_manifest:
+                    # Dirty catalog/apm.yml to simulate cmd_update bumping a pin.
+                    (work / "catalog" / "apm.yml").write_text("v2\n", encoding="utf-8")
                 (runner_tmp / "title").write_text("fix(catalog): bump pinned plugins\n", encoding="utf-8")
                 (runner_tmp / "auto-merge").write_text("false\n", encoding="utf-8")
                 (runner_tmp / "summary.md").write_text("summary\n", encoding="utf-8")
@@ -643,9 +650,11 @@ class CatalogParsingTests(unittest.TestCase):
                     text=True,
                     check=False,
                 )
-                if expect in ("refuse", "refuse_pr"):
+                if expect in ("refuse", "refuse_pr", "refuse_close"):
                     self.assertNotEqual(proc.returncode, 0)
-                    self.assertIn("Refusing to overwrite", proc.stderr)
+                    expected_msg = "Refusing to close" if expect == "refuse_close" else "Refusing to overwrite"
+                    self.assertIn(expected_msg, proc.stderr)
+                    self.assertNotIn("pr close", gh_log.read_text(encoding="utf-8"))
                     self.assertEqual(
                         _git(origin, "rev-parse", "refs/heads/catalog/bump"),
                         existing_sha,
@@ -699,6 +708,43 @@ class CatalogParsingTests(unittest.TestCase):
             with self.assertRaises(cb.CatalogError) as ctx:
                 cb.validate_local_catalog_deps(apm_file, sym_text)
             self.assertIn("symlink", str(ctx.exception))
+
+            # Relative dependency with symlinked intermediate directory
+            real_plugins = root / "real_plugins"
+            (real_plugins / "fleet-agents").mkdir(parents=True)
+            (root / "plugins_sym").symlink_to(real_plugins)
+            rel_sym_text = (
+                "name: demo\nversion: 1.0.0\ndependencies:\n  apm:\n"
+                "    - path: ../plugins_sym/fleet-agents\n"
+            )
+            with self.assertRaises(cb.CatalogError) as ctx:
+                cb.validate_local_catalog_deps(apm_file, rel_sym_text)
+            self.assertIn("symlink", str(ctx.exception))
+
+            # git: parent with '..' lexical collapse after segment
+            collapse_text = (
+                "name: demo\nversion: 1.0.0\ndependencies:\n  apm:\n"
+                "    - git: parent\n      path: plugins_sym/../skills/ok\n"
+            )
+            with self.assertRaises(cb.CatalogError) as ctx:
+                cb.validate_local_catalog_deps(apm_file, collapse_text)
+            self.assertIn("traversal after path segment", str(ctx.exception))
+
+    def test_format_summary_bounds_reasons_and_total_size(self) -> None:
+        src = cb.PluginSource(name="demo", repo="owner/demo", path="", track="branch", branch="main")
+        many_reasons = tuple(f"reason {i}: " + ("x" * 200) for i in range(400))
+        outcome = cb.BumpOutcome(
+            source=src,
+            old_sha="a" * 40,
+            new_sha="b" * 40,
+            resolved_ref="main",
+            status="bumped",
+            blocked_reasons=many_reasons,
+        )
+        summary = cb.format_summary([outcome], auto_merge=False, apm_crosscheck="y" * 60_000)
+        self.assertIn("reason(s) omitted", summary)
+        self.assertLessEqual(len(summary), cb.MAX_SUMMARY_CHARS)
+        self.assertIn("summary truncated", summary)
 
     def test_cmd_update_emits_sanitized_per_source_error_to_stderr(self) -> None:
         import io
@@ -814,7 +860,17 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             },
             "benign docs and reference data",
         )
-        self.assertEqual(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""), [])
+        with mock.patch.object(
+            cb,
+            "_load_yaml_no_dupes",
+            side_effect=lambda _t, p: {"items": ["a", "b"]} if "sample.yaml" in p else {"name": "demo", "description": "Demo skill"},
+        ):
+            self.assertEqual(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""), [])
+
+        # Without PyYAML, frontmatter & reference YAML fail closed for auto-merge.
+        with mock.patch.object(cb, "_load_yaml_no_dupes", return_value=None):
+            reasons = cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")
+            self.assertTrue(any("PyYAML" in r for r in reasons), reasons)
 
     def test_allowlist_blocks_manifest_version_only_change(self) -> None:
         updated_manifest = json.dumps(
@@ -1192,7 +1248,12 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             },
             "benign md",
         )
-        self.assertEqual(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""), [])
+        with mock.patch.object(
+            cb,
+            "_load_yaml_no_dupes",
+            return_value={"name": "a", "description": "helper"},
+        ):
+            self.assertEqual(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""), [])
 
     def test_blocks_extended_sensitive_filenames(self) -> None:
         for rel in (
@@ -1326,7 +1387,39 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
                 self.assertIsNotNone(err, f"expected non-skill frontmatter rejection for {label}")
 
         good_block = "---\nname: demo\ndescription: |\n  Line 1\n  Line 2\n---\n\n# Demo\n"
-        self.assertIsNone(cb._check_frontmatter(good_block, "SKILL.md", require_frontmatter=True))
+        with mock.patch.object(
+            cb,
+            "_load_yaml_no_dupes",
+            return_value={"name": "demo", "description": "Line 1\nLine 2\n"},
+        ):
+            self.assertIsNone(cb._check_frontmatter(good_block, "SKILL.md", require_frontmatter=True))
+
+        # Apostrophes in unquoted scalars must not trigger false-positive unterminated quotes.
+        apostrophe = "---\nname: demo\ndescription: Don't break things\n---\n\n# Demo\n"
+        with mock.patch.object(
+            cb,
+            "_load_yaml_no_dupes",
+            return_value={"name": "demo", "description": "Don't break things"},
+        ):
+            self.assertIsNone(cb._check_frontmatter(apostrophe, "SKILL.md", require_frontmatter=True))
+
+        # Indented forbidden keys under allow-listed metadata: must be blocked.
+        nested_hooks = (
+            "---\n"
+            "name: demo\n"
+            "description: ok\n"
+            "metadata:\n"
+            "  hooks: []\n"
+            "---\n\n# Demo\n"
+        )
+        nested_err = cb._check_frontmatter(nested_hooks, "SKILL.md", require_frontmatter=True)
+        self.assertIsNotNone(nested_err)
+        self.assertIn("hooks", nested_err or "")
+
+        # When PyYAML is unavailable, frontmatter fails closed.
+        with mock.patch.object(cb, "_load_yaml_no_dupes", return_value=None):
+            err = cb._check_frontmatter(good_block, "SKILL.md", require_frontmatter=True)
+            self.assertIn("PyYAML", err or "")
 
     def test_shell_injection_re_catches_punctuation_and_blockquotes(self) -> None:
         for snippet in (
@@ -1336,6 +1429,9 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             "**!`id`**",
             "> ```!\nid\n```",
             "- ```!\nid\n```",
+            "1. ```!\nid\n```",
+            "+ ```!\nid\n```",
+            "~~~!\nid\n~~~",
             "````!\nid\n````",
         ):
             with self.subTest(snippet=snippet):
@@ -1361,6 +1457,7 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             "bash -c 'python3 ${CLAUDE_PLUGIN_ROOT}/../shared/run.py'",
             "tool --script=${CLAUDE_PLUGIN_ROOT}/../shared/run.py",
             "POLICY=${CLAUDE_PLUGIN_ROOT}/../shared/policy.json python3 run.py",
+            "tool --env=POLICY=${CLAUDE_PLUGIN_ROOT}/../shared/policy.json",
             "cat ${CLAUDE_SKILL_DIR}/../shared/policy.json;",
             "cat <${CLAUDE_PROJECT_DIR}/../shared/policy.json",
         ):

@@ -81,7 +81,7 @@ FRONTMATTER_SCAN_DIRS = frozenset({"agents", "commands", "skills"})
 ALLOWED_FRONTMATTER_KEYS = frozenset(
     {"name", "description", "license", "metadata", "compatibility"}
 )
-SHELL_INJECTION_RE = re.compile(r"!`|^[ \t>*-]*`{3,}!", re.MULTILINE)
+SHELL_INJECTION_RE = re.compile(r"!`|^(?:[ \t>*+-]|\d+\.)*(?:`{3,}|~{3,})!", re.MULTILINE)
 ALLOWED_EXTENSIONLESS_TEXT_FILES = frozenset({"license", "notice", "copying"})
 ALLOWED_DATA_DIRS = frozenset({"references", "reference", "docs", "doc", "examples"})
 BLOCKED_DATA_FILENAMES = SENSITIVE_FILENAMES | frozenset(
@@ -758,6 +758,10 @@ def _load_yaml_no_dupes(text: str, path: str) -> object | None:
         raise CatalogError(f"{path}: invalid YAML: {exc}") from None
 
 
+MAX_REASONS_PER_PLUGIN = 50
+MAX_SUMMARY_CHARS = 50_000
+
+
 def _validate_yaml_subset_syntax(lines: list[str], path: str, *, require_mapping: bool) -> str | None:
     """Fail-closed syntax check for YAML frontmatter / reference YAML without PyYAML."""
     flow_stack: list[str] = []
@@ -791,9 +795,10 @@ def _validate_yaml_subset_syntax(lines: list[str], path: str, *, require_mapping
                 continue
             if ch == "#" and (i == 0 or segment[i - 1] in (" ", "\t")):
                 return None
-            if ch == "'":
+            at_scalar_start = i == 0 or segment[i - 1] in (" ", "\t", "[", "{", ",", ":")
+            if ch == "'" and at_scalar_start:
                 in_single = True
-            elif ch == '"':
+            elif ch == '"' and at_scalar_start:
                 in_double = True
             elif ch in ("[", "{"):
                 flow_stack.append(ch)
@@ -824,12 +829,13 @@ def _validate_yaml_subset_syntax(lines: list[str], path: str, *, require_mapping
             indent = len(line) - len(line.lstrip(" "))
             if "\t" in line[:indent]:
                 return f"{path}: tab indentation in YAML"
+            if require_mapping:
+                fm_forbidden = FORBIDDEN_FRONTMATTER_KEY_RE.match(line)
+                if fm_forbidden:
+                    return f"{path}: YAML frontmatter contains forbidden key {fm_forbidden.group(1)!r}"
             if require_mapping and indent == 0:
                 if stripped.startswith(("&", "*", "!", "<<:")):
                     return f"{path}: unsupported YAML directive/tag/merge in frontmatter"
-                match = FORBIDDEN_FRONTMATTER_KEY_RE.match(line)
-                if match:
-                    return f"{path}: YAML frontmatter contains forbidden key {match.group(1)!r}"
                 key_match = FRONTMATTER_KEY_RE.match(line)
                 if not key_match:
                     return f"{path}: unparseable frontmatter line {line!r}"
@@ -865,9 +871,20 @@ def _validate_yaml_subset_syntax(lines: list[str], path: str, *, require_mapping
                     if re.match(r"^[|>][+-]?\d*$", val):
                         block_scalar_indent = indent
                         continue
+                    if val.startswith(("&", "*", "!")):
+                        return f"{path}: unsupported YAML anchor/alias/tag"
                     err = scan_chars(val)
                     if err:
                         return err
+                    if (
+                        not in_single
+                        and not in_double
+                        and not flow_stack
+                        and val
+                        and not val.startswith(('"', "'"))
+                        and re.search(r":(?:\s|$)", _strip_yaml_scalar(val))
+                    ):
+                        return f"{path}: malformed YAML scalar containing unquoted colon"
                 elif stripped.startswith("- "):
                     item = stripped[2:].strip()
                     item_kv = FRONTMATTER_KEY_RE.match(item)
@@ -876,14 +893,20 @@ def _validate_yaml_subset_syntax(lines: list[str], path: str, *, require_mapping
                         if re.match(r"^[|>][+-]?\d*$", val):
                             block_scalar_indent = indent
                             continue
+                        if val.startswith(("&", "*", "!")):
+                            return f"{path}: unsupported YAML anchor/alias/tag"
                         err = scan_chars(val)
                         if err:
                             return err
                     else:
+                        if item.startswith(("&", "*", "!")):
+                            return f"{path}: unsupported YAML anchor/alias/tag"
                         err = scan_chars(item)
                         if err:
                             return err
                 else:
+                    if stripped.startswith(("&", "*", "!")):
+                        return f"{path}: unsupported YAML anchor/alias/tag"
                     err = scan_chars(stripped)
                     if err:
                         return err
@@ -947,17 +970,18 @@ def _check_frontmatter(
     subset_err = _validate_yaml_subset_syntax(fm_lines, path, require_mapping=True)
     if subset_err:
         return subset_err
-    # If PyYAML is installed, also validate with the full YAML parser (no dupes).
+    # Require full YAML parsing (PyYAML) before approving auto-merge.
     try:
         parsed = _load_yaml_no_dupes(fm_text, path)
     except CatalogError as exc:
         return str(exc)
-    if parsed is not None:
-        if not isinstance(parsed, dict):
-            return f"{path}: YAML frontmatter root is not a mapping"
-        for key in parsed:
-            if not isinstance(key, str) or key.lower() not in ALLOWED_FRONTMATTER_KEYS:
-                return f"{path}: YAML frontmatter key {key!r} is outside auto-merge allowlist"
+    if parsed is None:
+        return f"{path}: full YAML parser (PyYAML) unavailable; cannot approve for auto-merge"
+    if not isinstance(parsed, dict):
+        return f"{path}: YAML frontmatter root is not a mapping"
+    for key in parsed:
+        if not isinstance(key, str) or key.lower() not in ALLOWED_FRONTMATTER_KEYS:
+            return f"{path}: YAML frontmatter key {key!r} is outside auto-merge allowlist"
     return None
 
 
@@ -1007,9 +1031,14 @@ def _check_plain_text_blob(
                 reasons.append(yaml_err)
             else:
                 try:
-                    _load_yaml_no_dupes(normalized, f"{entry.path} ({label})")
+                    parsed_yaml = _load_yaml_no_dupes(normalized, f"{entry.path} ({label})")
                 except CatalogError as exc:
                     reasons.append(str(exc))
+                else:
+                    if parsed_yaml is None:
+                        reasons.append(
+                            f"{entry.path} ({label}): full YAML parser (PyYAML) unavailable; cannot approve for auto-merge"
+                        )
     return reasons
 
 
@@ -1219,7 +1248,9 @@ def _extract_candidate_paths(value: str, base_dirs: list[str]) -> tuple[set[str]
         if not cleaned_tok or cleaned_tok.startswith(("http://", "https://")):
             continue
         if cleaned_tok.startswith("-") and "=" in cleaned_tok:
-            token = cleaned_tok.split("=", 1)[1].strip(SHELL_PUNCT_STRIP)
+            flag_val = cleaned_tok.split("=", 1)[1].strip(SHELL_PUNCT_STRIP)
+            env_match = ENV_ASSIGN_RE.match(flag_val)
+            token = env_match.group(1).strip(SHELL_PUNCT_STRIP) if env_match else flag_val
         else:
             env_match = ENV_ASSIGN_RE.match(cleaned_tok)
             token = env_match.group(1).strip(SHELL_PUNCT_STRIP) if env_match else cleaned_tok
@@ -1824,8 +1855,14 @@ def format_summary(
             )
             if outcome.blocked_reasons:
                 lines.append("  - **Auto-merge blocked:**")
-                for reason in outcome.blocked_reasons:
+                shown = outcome.blocked_reasons[:MAX_REASONS_PER_PLUGIN]
+                for reason in shown:
                     lines.append(f"    - {reason}")
+                omitted = len(outcome.blocked_reasons) - len(shown)
+                if omitted > 0:
+                    lines.append(
+                        f"    - ... and {omitted} more reason(s) omitted (inspect full diff)"
+                    )
 
     bumped = [o for o in outcomes if o.status == "bumped"]
     if bumped and not auto_merge:
@@ -1849,7 +1886,11 @@ def format_summary(
             "",
             apm_crosscheck,
         ]
-    return "\n".join(lines) + "\n"
+    body = "\n".join(lines) + "\n"
+    if len(body) > MAX_SUMMARY_CHARS:
+        notice = "\n\n... (summary truncated to stay within GitHub PR body limits; inspect workflow logs and compare links)\n"
+        body = body[: MAX_SUMMARY_CHARS - len(notice)].rstrip() + notice
+    return body
 
 
 def parse_local_catalog_deps(text: str) -> list[tuple[bool, str]]:
@@ -1928,27 +1969,35 @@ def parse_local_catalog_deps(text: str) -> list[tuple[bool, str]]:
 
 def validate_local_catalog_deps(apm_file: Path, apm_text: str) -> None:
     """Verify every same-repository catalog dependency exists as a non-symlink directory inside repo root."""
-    repo_root = apm_file.resolve().parent.parent if apm_file.resolve().parent.name == "catalog" else ROOT.resolve()
     apm_dir = apm_file.resolve().parent
+    repo_root = apm_dir.parent if apm_dir.name == "catalog" else apm_dir
     for is_parent_git, raw_path in parse_local_catalog_deps(apm_text):
         cleaned = raw_path.strip()
         if cleaned.startswith("/") or "\\" in cleaned:
             raise CatalogError(f"invalid local catalog dependency path {raw_path!r}")
+        if _has_parent_traversal_after_segment(cleaned):
+            raise CatalogError(
+                f"local catalog dependency uses ambiguous '..' traversal after path segment: {raw_path!r}"
+            )
         base = repo_root if is_parent_git else apm_dir
-        joined = base / cleaned
-        # Reject symlinked path components along the local dependency path.
-        rel_check = Path(posixpath.normpath(cleaned)) if is_parent_git else None
-        if rel_check is not None:
-            cur = repo_root
-            for part in rel_check.parts:
-                if part in {"", "."}:
-                    continue
-                if part == "..":
-                    raise CatalogError(f"local catalog dependency escapes repository root: {raw_path!r}")
-                cur = cur / part
-                if cur.is_symlink():
-                    raise CatalogError(f"local catalog dependency traverses symlink: {raw_path!r}")
-        resolved = joined.resolve()
+        cur = base
+        for part in cleaned.split("/"):
+            if not part or part == ".":
+                continue
+            cur = cur / part
+            if part == "..":
+                try:
+                    cur.resolve().relative_to(repo_root)
+                except ValueError:
+                    raise CatalogError(
+                        f"local catalog dependency escapes repository root: {raw_path!r}"
+                    ) from None
+                continue
+            if cur.is_symlink():
+                raise CatalogError(
+                    f"local catalog dependency traverses symlink: {raw_path!r} ({cur.name})"
+                )
+        resolved = cur.resolve()
         try:
             resolved.relative_to(repo_root)
         except ValueError:
@@ -1957,7 +2006,7 @@ def validate_local_catalog_deps(apm_file: Path, apm_text: str) -> None:
             raise CatalogError(f"local catalog dependency does not exist: {raw_path!r}")
         if not resolved.is_dir():
             raise CatalogError(f"local catalog dependency is not a directory: {raw_path!r}")
-        if joined.is_symlink():
+        if cur.is_symlink():
             raise CatalogError(f"local catalog dependency must not be a symlink: {raw_path!r}")
 
 

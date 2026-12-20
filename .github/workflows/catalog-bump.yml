@@ -65,26 +65,10 @@ jobs:
         run: |
           pr="$(gh pr list --head "${BUMP_BRANCH}" --state open --limit 100 --json number,isCrossRepository,author \
             --jq "[.[] | select(.isCrossRepository == false and .author.is_bot == true and (.author.login == \"app/${APP_SLUG}\" or .author.login == \"${APP_SLUG}[bot]\"))][0].number // empty")"
-          if git diff --quiet -- catalog/apm.yml; then
-            echo "Catalog pins unchanged."
-            if [[ -n "${pr}" ]]; then
-              gh pr close "${pr}" --delete-branch --comment "main already matches upstream."
-            fi
-            exit 0
-          fi
-          title="$(cat "${RUNNER_TEMP}/title")"
-          auto_merge="$(cat "${RUNNER_TEMP}/auto-merge")"
-          {
-            echo "Automated bump of pinned catalog plugins in \`catalog/apm.yml\`."
-            echo
-            cat "${RUNNER_TEMP}/summary.md"
-          } > "${RUNNER_TEMP}/body.md"
           gh auth setup-git
           bot_id="$(gh api "/users/${APP_SLUG}%5Bbot%5D" --jq .id)"
           bot_name="${APP_SLUG}[bot]"
           bot_email="${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com"
-          git config user.name "${bot_name}"
-          git config user.email "${bot_email}"
 
           verify_bot_owned_tip() {
             local oid="$1"
@@ -99,7 +83,7 @@ jobs:
             local is_bot_only
             is_bot_only="$(printf '%s' "${compare_json}" | python3 -c '
           import json, sys
-          slug, email = sys.argv[1], sys.argv[2]
+          slug, email, oid = sys.argv[1], sys.argv[2], sys.argv[3]
           d = json.load(sys.stdin)
           commits = d.get("commits") or []
           if d.get("ahead_by") != 1 or len(commits) != 1:
@@ -112,7 +96,8 @@ jobs:
           commit_meta = c.get("commit") or {}
           logins = {f"{slug}[bot]", f"app/{slug}"}
           ok = (
-              len(parents) == 1
+              c.get("sha") == oid
+              and len(parents) == 1
               and author.get("type") == "Bot"
               and committer.get("type") == "Bot"
               and author.get("login") in logins
@@ -121,12 +106,35 @@ jobs:
               and (commit_meta.get("committer") or {}).get("email") == email
           )
           print("true" if ok else "false")
-          ' "${APP_SLUG}" "${bot_email}")"
+          ' "${APP_SLUG}" "${bot_email}" "${oid}")"
             if [[ "${is_bot_only}" != "true" ]]; then
               echo "Refusing to overwrite ${BUMP_BRANCH}: tip ${oid} is not a single verified bot-only commit." >&2
               return 1
             fi
           }
+
+          if git diff --quiet -- catalog/apm.yml; then
+            echo "Catalog pins unchanged."
+            if [[ -n "${pr}" ]]; then
+              git fetch origin "refs/heads/${BUMP_BRANCH}:refs/remotes/origin/${BUMP_BRANCH}"
+              remote_oid="$(git rev-parse "refs/remotes/origin/${BUMP_BRANCH}")"
+              if ! verify_bot_owned_tip "${remote_oid}"; then
+                echo "Refusing to close ${BUMP_BRANCH} PR #${pr}: branch tip contains non-bot or multi-commit changes." >&2
+                exit 1
+              fi
+              gh pr close "${pr}" --delete-branch --comment "main already matches upstream."
+            fi
+            exit 0
+          fi
+          title="$(cat "${RUNNER_TEMP}/title")"
+          auto_merge="$(cat "${RUNNER_TEMP}/auto-merge")"
+          {
+            echo "Automated bump of pinned catalog plugins in \`catalog/apm.yml\`."
+            echo
+            cat "${RUNNER_TEMP}/summary.md"
+          } > "${RUNNER_TEMP}/body.md"
+          git config user.name "${bot_name}"
+          git config user.email "${bot_email}"
 
           has_remote=false
           remote_oid=""
