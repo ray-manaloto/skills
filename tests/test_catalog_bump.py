@@ -220,7 +220,7 @@ class CatalogParsingTests(unittest.TestCase):
 
         with (
             mock.patch.dict(os.environ, {"GH_TOKEN": "tok-a", "GITHUB_TOKEN": "tok-b"}),
-            mock.patch.object(cb.shutil, "which", return_value="/usr/bin/apm"),
+            mock.patch.object(cb, "_resolve_apm_bin", return_value="/usr/bin/apm"),
             mock.patch.object(cb.subprocess, "run", side_effect=fake_run),
         ):
             msg = cb.run_apm_crosscheck("name: test\n")
@@ -427,6 +427,167 @@ class CatalogParsingTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(title_file.read_text(encoding="utf-8").strip(), "feat(catalog): add b")
 
+    def test_cmd_check_rejects_invalid_yaml_and_fails_closed(self) -> None:
+        cb.cmd_check(ROOT / "catalog" / "apm.yml", ROOT / "catalog-sources.toml")
+        valid = (ROOT / "catalog" / "apm.yml").read_text(encoding="utf-8")
+        bad = valid.replace("targets: [claude]", "targets: [claude", 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_file = Path(tmp) / "apm.yml"
+            bad_file.write_text(bad, encoding="utf-8")
+            with self.assertRaises(cb.CatalogError):
+                cb.cmd_check(bad_file, ROOT / "catalog-sources.toml")
+
+        with (
+            mock.patch.object(cb, "_resolve_apm_bin", return_value=None),
+            mock.patch.dict(sys.modules, {"yaml": None}),
+        ):
+            with self.assertRaises(cb.CatalogError) as ctx:
+                cb.validate_apm_yaml(valid)
+            self.assertIn("cannot validate YAML syntax", str(ctx.exception))
+
+    def test_parse_local_catalog_skills_supports_path_first_and_relative(self) -> None:
+        text = (
+            "name: demo\n"
+            "dependencies:\n"
+            "  apm:\n"
+            "    - path: skills/codeql\n"
+            "      git: parent\n"
+            "    - git: parent\n"
+            "      path: skills/shipkit\n"
+            "    - path: ../skills/extra\n"
+            "    - \"../skills/shorthand\"\n"
+            "    - path: ../plugins/fleet-agents\n"
+            "      targets: [claude]\n"
+            f"    - owner/remote#{'a' * 40}\n"
+        )
+        self.assertEqual(
+            cb.parse_local_catalog_skills(text),
+            ["codeql", "extra", "shipkit", "shorthand"],
+        )
+        sync_yml = (ROOT / ".github" / "workflows" / "sync.yml").read_text(encoding="utf-8")
+        self.assertIn("scripts/catalog_bump.py local-skills", sync_yml)
+        self.assertNotIn("awk -v s=\"skills/${skill}\" '$1 == \"path:\"", sync_yml)
+
+    def test_cmd_update_invalid_base_sources_does_not_rewrite_apm_yml(self) -> None:
+        old_sha = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            apm_file = tmp_path / "apm.yml"
+            sources_file = tmp_path / "catalog-sources.toml"
+            original = f"name: demo\ndependencies:\n  apm:\n    - owner/a#{old_sha}\n"
+            apm_file.write_text(original, encoding="utf-8")
+            sources_file.write_text(
+                '[[plugin]]\nname = "a"\nrepo = "owner/a"\ntrack = "branch"\nbranch = "main"\n',
+                encoding="utf-8",
+            )
+            missing_base = tmp_path / "missing.toml"
+            malformed_base = tmp_path / "malformed.toml"
+            malformed_base.write_text("[[plugin]\nname = ", encoding="utf-8")
+            for bad_base in (missing_base, malformed_base):
+                with (
+                    self.subTest(bad_base=bad_base.name),
+                    mock.patch.object(cb, "resolve_plugin_ref") as mock_resolve,
+                ):
+                    with self.assertRaises(cb.CatalogError):
+                        cb.cmd_update(
+                            apm_file=apm_file,
+                            sources_file=sources_file,
+                            dry_run=False,
+                            summary_path=None,
+                            auto_merge_flag=None,
+                            title_file=None,
+                            skip_apm_crosscheck=True,
+                            base_sources_file=bad_base,
+                        )
+                    mock_resolve.assert_not_called()
+                    self.assertEqual(apm_file.read_text(encoding="utf-8"), original)
+
+    def test_catalog_bump_workflow_refuses_unowned_existing_branch(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "catalog-bump.yml").read_text(encoding="utf-8")
+        marker = "      - name: Open or refresh the catalog bump pull request\n"
+        self.assertIn(marker, workflow)
+        after = workflow.split(marker, 1)[1]
+        step_script = "\n".join(
+            line[10:] for line in after.split("        run: |\n", 1)[1].splitlines() if line.startswith("          ")
+        )
+        self.assertIn("git ls-remote --heads origin", step_script)
+        for existing_remote in (True, False):
+            with self.subTest(existing_remote=existing_remote), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                origin = tmp_path / "origin.git"
+                work = tmp_path / "work"
+                runner_tmp = tmp_path / "runner"
+                bin_dir = tmp_path / "bin"
+                for d in (origin, work, runner_tmp, bin_dir):
+                    d.mkdir()
+                _git(origin, "init", "--bare", "-b", "main")
+                _init_repo(work)
+                (work / "catalog").mkdir()
+                (work / "catalog" / "apm.yml").write_text("v1\n", encoding="utf-8")
+                _git(work, "add", "--", "catalog/apm.yml")
+                _git(work, "commit", "-q", "-m", "init")
+                _git(work, "remote", "add", "origin", str(origin))
+                _git(work, "push", "-q", "origin", "main")
+
+                existing_sha = ""
+                if existing_remote:
+                    _git(work, "checkout", "-q", "-b", "catalog/bump")
+                    (work / "human.txt").write_text("do not overwrite\n", encoding="utf-8")
+                    _git(work, "add", "--", "human.txt")
+                    _git(work, "commit", "-q", "-m", "human branch")
+                    _git(work, "push", "-q", "origin", "catalog/bump")
+                    existing_sha = _git(origin, "rev-parse", "refs/heads/catalog/bump")
+                    _git(work, "checkout", "-q", "main")
+                    _git(work, "branch", "-D", "catalog/bump")
+
+                # Dirty catalog/apm.yml to simulate cmd_update bumping a pin.
+                (work / "catalog" / "apm.yml").write_text("v2\n", encoding="utf-8")
+                (runner_tmp / "title").write_text("fix(catalog): bump pinned plugins\n", encoding="utf-8")
+                (runner_tmp / "auto-merge").write_text("false\n", encoding="utf-8")
+                (runner_tmp / "summary.md").write_text("summary\n", encoding="utf-8")
+
+                gh_stub = bin_dir / "gh"
+                gh_log = tmp_path / "gh.log"
+                gh_stub.write_text(
+                    "#!/usr/bin/env bash\n"
+                    f"echo \"$*\" >> '{gh_log}'\n"
+                    "case \"$1 $2\" in\n"
+                    "  'pr list') exit 0 ;;\n"
+                    "  'api /users/'*) echo 42 ;;\n"
+                    "  'auth setup-git') exit 0 ;;\n"
+                    "  'pr create') exit 0 ;;\n"
+                    "  *) exit 0 ;;\n"
+                    "esac\n",
+                    encoding="utf-8",
+                )
+                gh_stub.chmod(0o755)
+                env = {
+                    **os.environ,
+                    "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                    "BUMP_BRANCH": "catalog/bump",
+                    "APP_SLUG": "sync-app",
+                    "RUNNER_TEMP": str(runner_tmp),
+                }
+                proc = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", step_script],
+                    cwd=work,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if existing_remote:
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("Refusing to overwrite existing remote branch", proc.stderr)
+                    self.assertEqual(
+                        _git(origin, "rev-parse", "refs/heads/catalog/bump"),
+                        existing_sha,
+                    )
+                else:
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn("pr create", gh_log.read_text(encoding="utf-8"))
+                    self.assertTrue(_git(origin, "rev-parse", "refs/heads/catalog/bump"))
+
     def test_classify_commit_title(self) -> None:
         self.assertEqual(cb.classify_commit_title({"a", "b"}, {"a", "b"}, 0), "")
         self.assertEqual(
@@ -482,7 +643,23 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
         self.assertTrue(cb.is_ancestor_commit(self.repo, self.base, newer))
         self.assertFalse(cb.is_ancestor_commit(self.repo, newer, self.base))
 
-    def test_benign_docs_and_manifest_version_allowed(self) -> None:
+    def test_allowlist_permits_docs_skills_and_unreferenced_reference_data(self) -> None:
+        updated_skill = self.base_skill_md + "\nMore guidance.\n"
+        new_sha = _commit(
+            self.repo,
+            {
+                "README.md": "# Demo v2\n",
+                "LICENSE": "MIT License\n",
+                "skills/demo/SKILL.md": updated_skill,
+                "skills/demo/references/notes.txt": "Plain reference notes.\n",
+                "skills/demo/references/sample.json": '["a", {"k": "v"}]\n',
+                "skills/demo/references/sample.yaml": "items:\n  - a\n  - b\n",
+            },
+            "benign docs and reference data",
+        )
+        self.assertEqual(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""), [])
+
+    def test_allowlist_blocks_manifest_version_only_change(self) -> None:
         updated_manifest = json.dumps(
             {
                 "name": "demo",
@@ -492,17 +669,146 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             },
             indent=2,
         )
-        updated_skill = self.base_skill_md + "\nMore guidance.\n"
         new_sha = _commit(
             self.repo,
-            {
-                "README.md": "# Demo v2\n",
-                ".claude-plugin/plugin.json": updated_manifest,
-                "skills/demo/SKILL.md": updated_skill,
-            },
-            "benign",
+            {".claude-plugin/plugin.json": updated_manifest},
+            "version-only manifest bump",
         )
-        self.assertEqual(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""), [])
+        reasons = cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")
+        self.assertTrue(any("manifest file changed" in r for r in reasons), reasons)
+
+    def test_allowlist_blocks_source_code_unknown_ext_binaries_mode_changes_and_hook_named_data(self) -> None:
+        # Non-executable code, unknown extension, config JSON outside allowed dirs, build txt
+        for rel, content in (
+            ("src/helper.py", "print('hi')\n"),
+            ("lib/index.js", "console.log('hi')\n"),
+            ("pkg/main.go", "package main\n"),
+            ("tool.unknown", "mystery\n"),
+            ("package.json", "{}\n"),
+            ("requirements.txt", "requests==2.0\n"),
+            ("CMakeLists.txt", "project(demo)\n"),
+            ("skills/demo/data.json", "{}\n"),
+        ):
+            with self.subTest(rel=rel):
+                branch = f"al-block-{rel.replace('/', '-').replace('.', '-')}"
+                _git(self.repo, "checkout", "-q", "-B", branch, self.base)
+                new_sha = _commit(self.repo, {rel: content}, f"add {rel}")
+                reasons = cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")
+                self.assertTrue(reasons, f"expected allow-list block for {rel}")
+
+        # Binary content disguised as .txt
+        _git(self.repo, "checkout", "-q", "-B", "al-binary-txt", self.base)
+        bin_path = self.repo / "docs" / "fake.txt"
+        bin_path.parent.mkdir(parents=True, exist_ok=True)
+        bin_path.write_bytes(b"hello\x00world")
+        _git(self.repo, "add", "--", "docs/fake.txt")
+        _git(self.repo, "commit", "-q", "-m", "binary txt")
+        new_sha = _git(self.repo, "rev-parse", "HEAD")
+        reasons = cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")
+        self.assertTrue(any("binary content" in r for r in reasons), reasons)
+
+        # Mode change 100755 -> 100644 on markdown
+        mode_entries = [
+            cb.DiffEntry(old_mode="100755", new_mode="100644", status="M", path="README.md")
+        ]
+        reasons = cb.evaluate_diff_entries(self.repo, self.base, self.base, "", mode_entries)
+        self.assertTrue(any("non-standard diff status/mode" in r for r in reasons), reasons)
+
+        # Rename status into code
+        rename_entries = [
+            cb.DiffEntry(old_mode="100644", new_mode="100644", status="R100", path="src/helper.py")
+        ]
+        reasons = cb.evaluate_diff_entries(self.repo, self.base, self.base, "", rename_entries)
+        self.assertTrue(any("non-standard diff status/mode" in r for r in reasons), reasons)
+
+        # Claude shell injection in SKILL.md
+        _git(self.repo, "checkout", "-q", "-B", "al-shell-inj", self.base)
+        inj_skill = self.base_skill_md + "\nRun !`id` now\n"
+        new_sha = _commit(self.repo, {"skills/demo/SKILL.md": inj_skill}, "shell injection")
+        reasons = cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")
+        self.assertTrue(any("shell injection" in r for r in reasons), reasons)
+
+        # Non-allowlisted frontmatter key in SKILL.md
+        _git(self.repo, "checkout", "-q", "-B", "al-fm-key", self.base)
+        fm_skill = "---\nname: demo\ndescription: Demo\nallowed-tools: Bash\n---\n\n# Demo\n"
+        new_sha = _commit(self.repo, {"skills/demo/SKILL.md": fm_skill}, "allowed-tools key")
+        reasons = cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")
+        self.assertTrue(any("outside auto-merge allowlist" in r for r in reasons), reasons)
+
+        # Reference data JSON named by a hook config referenced from plugin.json
+        _git(self.repo, "checkout", "-q", "-B", "al-hook-named-data", self.base)
+        hook_manifest = json.dumps(
+            {"name": "demo", "version": "1.0.0", "hooks": "./custom/my-hooks.json"},
+            indent=2,
+        )
+        hook_cfg = json.dumps(
+            {
+                "PreToolUse": [
+                    {"command": "python3 ${CLAUDE_PLUGIN_ROOT}/hooks/run.py --policy ${CLAUDE_PLUGIN_ROOT}/skills/demo/references/policy.json"}
+                ]
+            },
+            indent=2,
+        )
+        hook_base = _commit(
+            self.repo,
+            {
+                ".claude-plugin/plugin.json": hook_manifest,
+                "custom/my-hooks.json": hook_cfg,
+                "skills/demo/references/policy.json": '{"allow": true}\n',
+            },
+            "hook-named data base",
+        )
+        hook_edit = _commit(
+            self.repo,
+            {"skills/demo/references/policy.json": '{"allow": false}\n'},
+            "edit hook-named data",
+        )
+        reasons = cb.inspect_plugin_diff(self.repo, hook_base, hook_edit, "")
+        self.assertTrue(any("manifest-referenced path" in r for r in reasons), reasons)
+
+    def test_rejects_missing_or_non_dir_subpath_at_new_commit(self) -> None:
+        _git(self.repo, "checkout", "-q", "-B", "sub-del", self.base)
+        sub_base = _commit(self.repo, {"plugin/README.md": "# Plugin v1\n"}, "sub base")
+        _git(self.repo, "rm", "-q", "plugin/README.md")
+        _git(self.repo, "commit", "-q", "-m", "remove plugin dir")
+        sub_gone = _git(self.repo, "rev-parse", "HEAD")
+        reasons = cb.inspect_plugin_diff(self.repo, sub_base, sub_gone, "plugin")
+        self.assertTrue(any("does not exist" in r for r in reasons), reasons)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            apm_file = tmp_path / "apm.yml"
+            sources_file = tmp_path / "catalog-sources.toml"
+            original = f"name: demo\ndependencies:\n  apm:\n    - owner/demo/plugin#{sub_base}\n"
+            apm_file.write_text(original, encoding="utf-8")
+            sources_file.write_text(
+                '[[plugin]]\nname = "demo"\nrepo = "owner/demo"\npath = "plugin"\ntrack = "branch"\nbranch = "main"\n',
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(cb, "resolve_plugin_ref", return_value=(sub_gone, "main")),
+                mock.patch.object(cb, "_ensure_repo_commits", return_value=self.repo),
+            ):
+                rc = cb.cmd_update(
+                    apm_file=apm_file,
+                    sources_file=sources_file,
+                    dry_run=False,
+                    summary_path=None,
+                    auto_merge_flag=None,
+                    title_file=None,
+                    skip_apm_crosscheck=True,
+                )
+            self.assertEqual(rc, 1)
+            self.assertEqual(apm_file.read_text(encoding="utf-8"), original)
+
+        # Subpath replaced by a regular file
+        _git(self.repo, "checkout", "-q", "-B", "sub-file", sub_base)
+        _git(self.repo, "rm", "-q", "plugin/README.md")
+        (self.repo / "plugin").write_text("not a directory\n", encoding="utf-8")
+        _git(self.repo, "add", "--", "plugin")
+        _git(self.repo, "commit", "-q", "-m", "replace dir with file")
+        sub_file = _git(self.repo, "rev-parse", "HEAD")
+        self.assertIn("is not a directory", cb.verify_subpath_exists(self.repo, sub_file, "plugin") or "")
 
     def test_blocks_sensitive_directories(self) -> None:
         for rel in (

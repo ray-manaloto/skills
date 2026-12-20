@@ -30,6 +30,11 @@ jobs:
           persist-credentials: false
       - name: Verify the mirror against the locked upstream commits
         run: python3 scripts/skills.py check --upstream
+      - name: Install mise
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: 2026.12.14
+          cache: false # Keep CI clean and reproducible; tools are pinned in mise.toml/mise.lock.
       - name: Verify catalog manifest and pin sources
         run: python3 scripts/catalog_bump.py check
       - name: Run catalog bump unit tests

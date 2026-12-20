@@ -85,7 +85,11 @@ jobs:
           if [[ -n "${pr}" ]]; then
             git fetch origin "${BUMP_BRANCH}"
           else
-            git fetch origin "${BUMP_BRANCH}" 2>/dev/null || true
+            existing_ref="$(git ls-remote --heads origin "refs/heads/${BUMP_BRANCH}")"
+            if [[ -n "${existing_ref}" ]]; then
+              echo "Refusing to overwrite existing remote branch ${BUMP_BRANCH} without a verified open bot-owned PR." >&2
+              exit 1
+            fi
           fi
           git switch --create "${BUMP_BRANCH}"
           git add catalog/apm.yml
@@ -102,12 +106,17 @@ jobs:
                 ;;
             esac
           fi
-          remote_tree="$(git rev-parse --verify "refs/remotes/origin/${BUMP_BRANCH}^{tree}" 2>/dev/null || true)"
-          local_tree="$(git rev-parse "HEAD^{tree}")"
-          if [[ -z "${pr}" || "${remote_tree}" != "${local_tree}" ]]; then
-            git push --force-with-lease origin "${BUMP_BRANCH}"
+          if [[ -n "${pr}" ]]; then
+            remote_tree="$(git rev-parse --verify "refs/remotes/origin/${BUMP_BRANCH}^{tree}")"
+            local_tree="$(git rev-parse "HEAD^{tree}")"
+            if [[ "${remote_tree}" != "${local_tree}" ]]; then
+              remote_oid="$(git rev-parse "refs/remotes/origin/${BUMP_BRANCH}")"
+              git push --force-with-lease="refs/heads/${BUMP_BRANCH}:${remote_oid}" origin "${BUMP_BRANCH}"
+            else
+              echo "Remote ${BUMP_BRANCH} tree already matches; skipping force-push."
+            fi
           else
-            echo "Remote ${BUMP_BRANCH} tree already matches; skipping force-push."
+            git push --force-with-lease="refs/heads/${BUMP_BRANCH}:" origin "${BUMP_BRANCH}"
           fi
           if [[ -n "${pr}" ]]; then
             gh pr edit "${pr}" --title "${title}" --body-file "${RUNNER_TEMP}/body.md"

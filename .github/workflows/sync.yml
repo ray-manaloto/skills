@@ -73,8 +73,9 @@ jobs:
           # cuts a patch release for catalog changes and skips chore: syncs.
           commit_title="chore: sync upstream skills"
           if [[ -f catalog/apm.yml ]]; then
+            catalog_skills="$(python3 scripts/catalog_bump.py local-skills)"
             changed_members="$(git diff --cached --name-only --no-renames -- skills/ | awk -F/ 'NF>=2 {print $2}' | sort -u | while IFS= read -r skill; do
-              if [[ -n "${skill}" ]] && awk -v s="skills/${skill}" '$1 == "path:" && $2 == s { found=1 } END { exit !found }' catalog/apm.yml; then
+              if [[ -n "${skill}" ]] && printf '%s\n' "${catalog_skills}" | grep -Fxq -- "${skill}"; then
                 printf '%s\n' "${skill}"
               fi
             done | paste -sd, -)"

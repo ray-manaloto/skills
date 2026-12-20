@@ -60,8 +60,54 @@ SENSITIVE_FILENAMES = frozenset(
 SENSITIVE_MANIFEST_KEYS = frozenset(
     {"hooks", "mcpServers", "lspServers", "userConfig", "workflows"}
 )
-MANIFEST_PATH_REF_KEYS = frozenset({"hooks", "mcpServers", "lspServers"})
+MANIFEST_PATH_REF_KEYS = frozenset(
+    {"hooks", "mcpServers", "lspServers", "bin", "workflows", "monitors"}
+)
+HOOK_AND_CONFIG_REF_FILENAMES = frozenset(
+    {
+        "hooks.json",
+        ".mcp.json",
+        "mcp.json",
+        "mcp_config.json",
+        ".lsp.json",
+        "lsp.json",
+        "settings.json",
+        "gemini-extension.json",
+        "marketplace.json",
+    }
+)
 FRONTMATTER_SCAN_DIRS = frozenset({"agents", "commands", "skills"})
+ALLOWED_FRONTMATTER_KEYS = frozenset(
+    {"name", "description", "license", "metadata", "compatibility"}
+)
+SHELL_INJECTION_RE = re.compile(r"(^|\s)!`|^[ \t]*```!", re.MULTILINE)
+ALLOWED_EXTENSIONLESS_TEXT_FILES = frozenset({"license", "notice", "copying"})
+ALLOWED_DATA_DIRS = frozenset({"references", "reference", "docs", "doc", "examples"})
+BLOCKED_DATA_FILENAMES = SENSITIVE_FILENAMES | frozenset(
+    {
+        "plugin.json",
+        "marketplace.json",
+        "package.json",
+        "package-lock.json",
+        "composer.json",
+        "tsconfig.json",
+        "deno.json",
+        "jsr.json",
+        "pnpm-lock.yaml",
+        "aube-lock.yaml",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "compose.yml",
+        "compose.yaml",
+    }
+)
+ALLOWED_DIFF_STATES = frozenset(
+    {
+        ("A", "000000", "100644"),
+        ("M", "100644", "100644"),
+        ("D", "100644", "000000"),
+    }
+)
 SPECIAL_GIT_MODES = frozenset({"120000", "160000"})
 FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z_][\w-]*):(?:\s*(.*))?$")
 FORBIDDEN_FRONTMATTER_KEY_RE = re.compile(
@@ -150,8 +196,11 @@ def normalize_subpath(raw: str | None) -> str:
 
 
 def load_catalog_sources(path: Path = CATALOG_SOURCES_FILE) -> list[PluginSource]:
-    with path.open("rb") as fh:
-        data = tomllib.load(fh)
+    try:
+        with path.open("rb") as fh:
+            data = tomllib.load(fh)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise CatalogError(f"failed to load {path}: {exc}") from None
     raw_plugins = data.get("plugin")
     if not isinstance(raw_plugins, list) or not raw_plugins:
         raise CatalogError(f"{path} must contain at least one [[plugin]] entry")
@@ -342,6 +391,108 @@ def parse_apm_yml(text: str) -> list[ApmEntry]:
     return entries
 
 
+def parse_local_catalog_skills(text: str) -> list[str]:
+    """Return sorted unique skill names referenced as local `skills/<name>` entries in dependencies.apm."""
+    lines = text.splitlines()
+    in_deps = False
+    deps_indent = -1
+    deps_child_indent: int | None = None
+    in_apm = False
+    apm_indent = -1
+    item_indent: int | None = None
+    skills: set[str] = set()
+
+    current_block: dict[str, str] | None = None
+
+    def _record_local_path(raw_path: str, is_parent_git: bool) -> None:
+        cleaned = raw_path.strip().strip("'\"")
+        if cleaned.startswith("./"):
+            cleaned = cleaned[2:]
+        elif not is_parent_git and cleaned.startswith("../"):
+            cleaned = cleaned[3:]
+        elif not is_parent_git:
+            return
+        if cleaned.startswith("/") or "\\" in cleaned:
+            return
+        parts = [p for p in cleaned.split("/") if p]
+        if any(p in {".", ".."} for p in parts):
+            return
+        if len(parts) == 2 and parts[0] == "skills":
+            skills.add(parts[1])
+
+    def flush_block() -> None:
+        nonlocal current_block
+        if current_block is None:
+            return
+        git_val = current_block.get("git")
+        path_val = current_block.get("path")
+        if path_val is not None:
+            if git_val == "parent":
+                _record_local_path(path_val, is_parent_git=True)
+            elif git_val is None and path_val.startswith(("./", "../")):
+                _record_local_path(path_val, is_parent_git=False)
+        current_block = None
+
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if "\t" in line[:indent]:
+            raise CatalogError(f"apm.yml line {idx + 1}: tab indentation is not supported")
+
+        if not in_deps:
+            if indent == 0 and stripped == "dependencies:":
+                in_deps = True
+                deps_indent = indent
+            continue
+
+        if indent <= deps_indent:
+            flush_block()
+            break
+
+        if not in_apm:
+            if deps_child_indent is None:
+                deps_child_indent = indent
+            if indent == deps_child_indent and stripped == "apm:":
+                in_apm = True
+                apm_indent = indent
+            continue
+
+        if indent <= apm_indent:
+            flush_block()
+            in_apm = False
+            continue
+
+        if item_indent is None and stripped.startswith("- "):
+            item_indent = indent
+
+        if item_indent is not None and indent == item_indent and stripped.startswith("- "):
+            flush_block()
+            rest = stripped[2:].strip()
+            kv_match = re.match(r"^([A-Za-z_][\w-]*):(.*)$", rest)
+            if kv_match:
+                key = kv_match.group(1)
+                val = _strip_yaml_scalar(kv_match.group(2))
+                current_block = {key: val}
+            else:
+                val = _strip_yaml_scalar(rest)
+                if val.startswith(("./", "../")):
+                    _record_local_path(val, is_parent_git=False)
+            continue
+
+        if current_block is not None and item_indent is not None and indent > item_indent:
+            kv_match = re.match(r"^([A-Za-z_][\w-]*):(.*)$", stripped)
+            if kv_match:
+                key = kv_match.group(1)
+                val = _strip_yaml_scalar(kv_match.group(2))
+                current_block[key] = val
+            continue
+
+    flush_block()
+    return sorted(skills)
+
+
 def match_catalog_entries(
     sources: list[PluginSource],
     entries: list[ApmEntry],
@@ -506,7 +657,7 @@ def _read_git_blob(repo_dir: Path, commit: str, path: str) -> bytes:
     return proc.stdout
 
 
-def _load_json_object_no_dupes(raw: bytes, path: str) -> dict:
+def _load_json_no_dupes(raw: bytes, path: str) -> object:
     def reject_dupes(pairs: list[tuple[str, object]]) -> dict:
         obj: dict = {}
         for key, value in pairs:
@@ -515,7 +666,11 @@ def _load_json_object_no_dupes(raw: bytes, path: str) -> dict:
             obj[key] = value
         return obj
 
-    parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=reject_dupes)
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=reject_dupes)
+
+
+def _load_json_object_no_dupes(raw: bytes, path: str) -> dict:
+    parsed = _load_json_no_dupes(raw, path)
     if not isinstance(parsed, dict):
         raise CatalogError(f"{path}: manifest root is not a JSON object")
     return parsed
@@ -580,9 +735,53 @@ def _check_frontmatter(
         match = FORBIDDEN_FRONTMATTER_KEY_RE.match(line)
         if match:
             return f"{path}: YAML frontmatter contains forbidden key {match.group(1)!r}"
-        if line[0] not in (" ", "\t") and not FRONTMATTER_KEY_RE.match(line):
-            return f"{path}: unparseable frontmatter line {line!r}"
+        if line[0] not in (" ", "\t"):
+            key_match = FRONTMATTER_KEY_RE.match(line)
+            if not key_match:
+                return f"{path}: unparseable frontmatter line {line!r}"
+            key = key_match.group(1)
+            if key.lower() not in ALLOWED_FRONTMATTER_KEYS:
+                return f"{path}: YAML frontmatter key {key!r} is outside auto-merge allowlist"
     return f"{path}: unclosed YAML frontmatter"
+
+
+def _check_plain_text_blob(
+    repo_dir: Path,
+    old_sha: str,
+    new_sha: str,
+    entry: DiffEntry,
+    *,
+    check_shell_injection: bool = False,
+    validate_json: bool = False,
+) -> list[str]:
+    reasons: list[str] = []
+    checks = []
+    if entry.status != "A":
+        checks.append(("old", old_sha))
+    if entry.status != "D":
+        checks.append(("new", new_sha))
+    for label, commit in checks:
+        try:
+            raw = _read_git_blob(repo_dir, commit, entry.path)
+        except (CatalogError, subprocess.CalledProcessError, OSError) as exc:
+            reasons.append(f"{entry.path} ({label}): unreadable blob ({exc})")
+            continue
+        if b"\x00" in raw:
+            reasons.append(f"{entry.path} ({label}): binary content (NUL byte) not allowed for auto-merge")
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            reasons.append(f"{entry.path} ({label}): non-UTF-8 content not allowed for auto-merge ({exc})")
+            continue
+        if check_shell_injection and SHELL_INJECTION_RE.search(text):
+            reasons.append(f"{entry.path} ({label}): contains Claude shell injection syntax")
+        if validate_json:
+            try:
+                _load_json_no_dupes(raw, f"{entry.path} ({label})")
+            except (CatalogError, ValueError) as exc:
+                reasons.append(f"{entry.path} ({label}): invalid JSON data ({exc})")
+    return reasons
 
 
 def _check_markdown_frontmatter_change(
@@ -649,6 +848,23 @@ def _check_path_ancestors(repo_dir: Path, commit: str, path: str, label: str) ->
         if mode == "120000":
             reasons.append(f"{label} or ancestor is a symlink at {commit[:7]}: {anc_path}")
     return reasons
+
+
+def verify_subpath_exists(repo_dir: Path, commit: str, subpath: str) -> str | None:
+    """Return an error string if `subpath` does not exist as a directory tree at `commit`."""
+    if not subpath:
+        return None
+    proc = git("ls-tree", "-z", commit, "--", subpath, cwd=repo_dir, text=False)
+    items = _parse_ls_tree_z(proc.stdout)
+    if not items:
+        return f"configured subpath {subpath!r} does not exist at {commit[:7]}"
+    mode, obj_type, matched_path = items[0]
+    if matched_path != subpath or mode != "040000" or obj_type != "tree":
+        return (
+            f"configured subpath {subpath!r} is not a directory at {commit[:7]} "
+            f"({mode} {obj_type})"
+        )
+    return None
 
 
 def _has_parent_traversal_after_segment(raw_target: str) -> bool:
@@ -806,37 +1022,100 @@ def _collect_manifest_referenced_paths(
     commit: str,
     subpath: str,
 ) -> tuple[set[str], list[str]]:
-    """Collect repo-relative paths named by sensitive `plugin.json` fields."""
+    """Collect repo-relative paths named by manifests, hook configs, and MCP/LSP configs."""
     referenced: set[str] = set()
     reasons: list[str] = []
     args = ["ls-tree", "-r", "-z", commit]
     if subpath:
         args.extend(["--", subpath])
     proc = git(*args, cwd=repo_dir, text=False)
+    blobs: dict[str, tuple[str, str]] = {}
     for mode, obj_type, path in _parse_ls_tree_z(proc.stdout):
-        if obj_type != "blob" or mode == "120000":
+        if obj_type == "blob" and mode != "120000":
+            blobs[path] = (mode, obj_type)
+
+    def _record_candidates(raw_values: list[str], base_dirs: list[str]) -> list[str]:
+        found_json: list[str] = []
+        for text in raw_values:
+            cands, cand_reasons = _extract_candidate_paths(text, base_dirs)
+            for cand in cands:
+                reasons.extend(
+                    _check_path_ancestors(repo_dir, commit, cand, "manifest-referenced path")
+                )
+                if cand.lower().endswith(".json"):
+                    found_json.append(cand)
+            referenced.update(cands)
+            reasons.extend(cand_reasons)
+        return found_json
+
+    pending_config_jsons: list[str] = []
+    visited_config_jsons: set[str] = set()
+
+    for path in sorted(blobs):
+        lower_base = posixpath.basename(path).lower()
+        parts_lower = {p.lower() for p in path.split("/")[:-1]}
+        is_plugin_manifest = lower_base == "plugin.json"
+        is_hook_or_config = (
+            lower_base in HOOK_AND_CONFIG_REF_FILENAMES
+            or lower_base.endswith(".mcp.json")
+            or (lower_base.endswith(".json") and "hooks" in parts_lower)
+        )
+        if not is_plugin_manifest and not is_hook_or_config:
             continue
-        if posixpath.basename(path).lower() != "plugin.json":
-            continue
+        if is_hook_or_config:
+            visited_config_jsons.add(path)
         try:
             raw = _read_git_blob(repo_dir, commit, path)
-            manifest = _load_json_object_no_dupes(raw, path)
+            config_obj = _load_json_no_dupes(raw, path)
         except (CatalogError, subprocess.CalledProcessError, UnicodeDecodeError, ValueError) as exc:
-            reasons.append(f"unreadable or invalid manifest {path} at {commit[:7]}: {exc}")
+            reasons.append(f"unreadable or invalid config {path} at {commit[:7]}: {exc}")
             continue
-        manifest_dir = posixpath.dirname(path)
-        base_dirs = list(dict.fromkeys([subpath, manifest_dir]))
-        for key in sorted(MANIFEST_PATH_REF_KEYS):
-            if key not in manifest:
+        config_dir = posixpath.dirname(path)
+        base_dirs = list(dict.fromkeys([subpath, config_dir]))
+        if is_plugin_manifest:
+            if not isinstance(config_obj, dict):
+                reasons.append(f"unreadable or invalid manifest {path} at {commit[:7]}: root is not a JSON object")
                 continue
-            for text in _iter_strings(manifest[key]):
-                cands, cand_reasons = _extract_candidate_paths(text, base_dirs)
-                for cand in cands:
-                    reasons.extend(
-                        _check_path_ancestors(repo_dir, commit, cand, "manifest-referenced path")
-                    )
-                referenced.update(cands)
-                reasons.extend(cand_reasons)
+            for key in sorted(MANIFEST_PATH_REF_KEYS):
+                if key not in config_obj:
+                    continue
+                found_jsons = _record_candidates(_iter_strings(config_obj[key]), base_dirs)
+                for jpath in found_jsons:
+                    if jpath not in visited_config_jsons:
+                        pending_config_jsons.append(jpath)
+        else:
+            found_jsons = _record_candidates(_iter_strings(config_obj), base_dirs)
+            for jpath in found_jsons:
+                if jpath not in visited_config_jsons:
+                    pending_config_jsons.append(jpath)
+
+    # Follow JSON hook/MCP/LSP configs referenced by manifests or other configs
+    while pending_config_jsons:
+        jpath = pending_config_jsons.pop()
+        if jpath in visited_config_jsons:
+            continue
+        visited_config_jsons.add(jpath)
+        if jpath in blobs:
+            info = blobs[jpath]
+        else:
+            check_proc = git("ls-tree", "-z", commit, "--", jpath, cwd=repo_dir, text=False)
+            items = _parse_ls_tree_z(check_proc.stdout)
+            if not items or items[0][0] == "120000" or items[0][1] != "blob":
+                continue
+            info = (items[0][0], items[0][1])
+        del info
+        try:
+            raw = _read_git_blob(repo_dir, commit, jpath)
+            config_obj = _load_json_no_dupes(raw, jpath)
+        except (CatalogError, subprocess.CalledProcessError, UnicodeDecodeError, ValueError) as exc:
+            reasons.append(f"unreadable or invalid referenced config {jpath} at {commit[:7]}: {exc}")
+            continue
+        config_dir = posixpath.dirname(jpath)
+        base_dirs = list(dict.fromkeys([subpath, config_dir]))
+        for next_json in _record_candidates(_iter_strings(config_obj), base_dirs):
+            if next_json not in visited_config_jsons:
+                pending_config_jsons.append(next_json)
+
     return referenced, reasons
 
 
@@ -850,79 +1129,142 @@ def evaluate_diff_entries(
     external_targets: set[str] | None = None,
     manifest_ref_paths: set[str] | None = None,
 ) -> list[str]:
-    """Return blocking reasons if any diff entry violates the auto-merge guard."""
+    """Return blocking reasons unless every diff entry is positively allow-listed inert text."""
     reasons: list[str] = []
     prefix = f"{subpath}/" if subpath else ""
     ext_targets = external_targets or set()
     ref_paths = manifest_ref_paths or set()
     for entry in entries:
-        if entry.old_mode in SPECIAL_GIT_MODES or entry.new_mode in SPECIAL_GIT_MODES:
-            reasons.append(
+        entry_reasons: list[str] = []
+        is_special_mode = entry.old_mode in SPECIAL_GIT_MODES or entry.new_mode in SPECIAL_GIT_MODES
+        if is_special_mode:
+            entry_reasons.append(
                 f"special git mode ({entry.old_mode}->{entry.new_mode}) in {entry.path}"
             )
-            continue
 
         matched_ext = next(
             (t for t in sorted(ext_targets) if _is_within_subpath(entry.path, t)),
             None,
         )
         if matched_ext is not None:
-            reasons.append(f"external symlink target {matched_ext!r} modified: {entry.path}")
-            continue
+            entry_reasons.append(f"external symlink target {matched_ext!r} modified: {entry.path}")
 
         matched_ref = next(
             (r for r in sorted(ref_paths) if _is_within_subpath(entry.path, r)),
             None,
         )
         if matched_ref is not None:
-            reasons.append(f"manifest-referenced path {matched_ref!r} modified: {entry.path}")
-            continue
+            entry_reasons.append(f"manifest-referenced path {matched_ref!r} modified: {entry.path}")
 
         rel_path = entry.path
+        in_subpath = True
         if prefix:
             if rel_path == subpath:
-                reasons.append(f"plugin subpath replaced by non-directory entry: {entry.path}")
-                continue
-            if not rel_path.startswith(prefix):
-                continue
-            rel_path = rel_path[len(prefix) :]
+                entry_reasons.append(f"plugin subpath replaced by non-directory entry: {entry.path}")
+                in_subpath = False
+            elif not rel_path.startswith(prefix):
+                if not entry_reasons:
+                    continue
+                in_subpath = False
+            else:
+                rel_path = rel_path[len(prefix) :]
 
-        if entry.new_mode == "100755":
-            reasons.append(f"executable file mode (100755) touched: {entry.path}")
+        if not in_subpath:
+            reasons.extend(entry_reasons)
             continue
+
+        is_exec_new = entry.new_mode == "100755"
+        if is_exec_new:
+            entry_reasons.append(f"executable file mode (100755) touched: {entry.path}")
+
+        if (
+            not is_special_mode
+            and not is_exec_new
+            and (entry.status, entry.old_mode, entry.new_mode) not in ALLOWED_DIFF_STATES
+        ):
+            entry_reasons.append(
+                f"non-standard diff status/mode ({entry.status} {entry.old_mode}->{entry.new_mode}) in {entry.path}"
+            )
 
         parts = rel_path.split("/")
         lowered_parts = {p.lower() for p in parts}
         hit_dirs = sorted(lowered_parts & SENSITIVE_DIRS)
         if hit_dirs:
-            reasons.append(f"sensitive directory {hit_dirs} touched: {entry.path}")
-            continue
+            entry_reasons.append(f"sensitive directory {hit_dirs} touched: {entry.path}")
 
         basename = parts[-1]
         lower_base = basename.lower()
         if lower_base in SENSITIVE_FILENAMES or lower_base.endswith(".mcp.json"):
-            reasons.append(f"sensitive MCP/hooks/config file touched: {entry.path}")
-            continue
+            entry_reasons.append(f"sensitive MCP/hooks/config file touched: {entry.path}")
 
         if lower_base == "plugin.json":
-            reasons.extend(_check_manifest_change(repo_dir, old_sha, new_sha, entry))
-            continue
+            entry_reasons.extend(_check_manifest_change(repo_dir, old_sha, new_sha, entry))
 
         if lower_base == "skill.md":
-            reasons.extend(
+            entry_reasons.extend(
                 _check_markdown_frontmatter_change(
                     repo_dir, old_sha, new_sha, entry, require_frontmatter=True
                 )
             )
-            continue
-
-        parent_dirs_lower = {p.lower() for p in parts[:-1]}
-        if lower_base.endswith(".md") and (parent_dirs_lower & FRONTMATTER_SCAN_DIRS):
-            reasons.extend(
+        elif lower_base.endswith(".md"):
+            entry_reasons.extend(
                 _check_markdown_frontmatter_change(
                     repo_dir, old_sha, new_sha, entry, require_frontmatter=False
                 )
             )
+
+        # Positive allow-list: only inert docs/skill text and unreferenced reference data.
+        has_hidden_segment = any(p.startswith(".") for p in parts)
+        allowlisted = False
+        if not has_hidden_segment and not is_special_mode and not is_exec_new and (
+            entry.status,
+            entry.old_mode,
+            entry.new_mode,
+        ) in ALLOWED_DIFF_STATES:
+            parent_dirs_lower = {p.lower() for p in parts[:-1]}
+            if lower_base.endswith(".md"):
+                allowlisted = True
+                entry_reasons.extend(
+                    _check_plain_text_blob(
+                        repo_dir, old_sha, new_sha, entry, check_shell_injection=True
+                    )
+                )
+            elif lower_base in ALLOWED_EXTENSIONLESS_TEXT_FILES or (
+                lower_base.endswith(".txt")
+                and lower_base != "cmakelists.txt"
+                and "requirements" not in lower_base
+                and "constraints" not in lower_base
+            ):
+                allowlisted = True
+                entry_reasons.extend(_check_plain_text_blob(repo_dir, old_sha, new_sha, entry))
+            elif (
+                lower_base.endswith((".json", ".yaml", ".yml"))
+                and lower_base not in BLOCKED_DATA_FILENAMES
+                and bool(parent_dirs_lower & ALLOWED_DATA_DIRS)
+            ):
+                allowlisted = True
+                entry_reasons.extend(
+                    _check_plain_text_blob(
+                        repo_dir,
+                        old_sha,
+                        new_sha,
+                        entry,
+                        validate_json=lower_base.endswith(".json"),
+                    )
+                )
+
+        if not allowlisted:
+            if lower_base == "plugin.json":
+                if not any("manifest sensitive field" in r for r in entry_reasons):
+                    entry_reasons.append(
+                        f"manifest file changed (outside docs/skill text allowlist): {entry.path}"
+                    )
+            elif not entry_reasons:
+                entry_reasons.append(
+                    f"file outside docs/skill text auto-merge allowlist: {entry.path}"
+                )
+
+        reasons.extend(entry_reasons)
     return reasons
 
 
@@ -937,6 +1279,9 @@ def inspect_plugin_diff(
         external_targets: set[str] = set()
         manifest_ref_paths: set[str] = set()
         pre_reasons: list[str] = []
+        subpath_err = verify_subpath_exists(repo_dir, new_sha, subpath)
+        if subpath_err is not None:
+            pre_reasons.append(subpath_err)
         for commit in (old_sha, new_sha):
             ext, ext_reasons = _collect_symlink_targets_and_check_ancestors(
                 repo_dir, commit, subpath
@@ -1053,9 +1398,87 @@ def _crosscheck_manifest_text(apm_text: str) -> str:
     return "".join(out)
 
 
+def _resolve_apm_bin() -> str | None:
+    mise_bin = shutil.which("mise")
+    if mise_bin:
+        try:
+            proc = subprocess.run(
+                [mise_bin, "-C", str(ROOT), "which", "apm"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            resolved = proc.stdout.strip()
+            if proc.returncode == 0 and resolved:
+                return resolved
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    return shutil.which("apm")
+
+
+def validate_apm_yaml(apm_text: str) -> None:
+    """Validate `apm.yml` syntax and root structure with PyYAML and/or `apm targets --json`."""
+    validated = False
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        yaml = None
+    if yaml is not None:
+        try:
+            parsed = yaml.safe_load(apm_text)
+        except yaml.YAMLError as exc:
+            raise CatalogError(f"invalid YAML in apm.yml: {exc}") from None
+        if not isinstance(parsed, dict):
+            raise CatalogError("invalid YAML in apm.yml: root document must be a mapping")
+        validated = True
+
+    apm_bin = _resolve_apm_bin()
+    if apm_bin:
+        with tempfile.TemporaryDirectory(prefix="catalog-apm-yaml-") as tmp:
+            tmp_root = Path(tmp)
+            tmp_home = tmp_root / "home"
+            tmp_home.mkdir()
+            (tmp_root / "apm.yml").write_text(apm_text, encoding="utf-8")
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in {"GH_TOKEN", "GITHUB_TOKEN"}
+            }
+            env.update(
+                {
+                    "HOME": str(tmp_home),
+                    "XDG_CONFIG_HOME": str(tmp_home / ".config"),
+                    "CLAUDE_CONFIG_DIR": str(tmp_home / ".claude"),
+                    "NO_COLOR": "1",
+                }
+            )
+            try:
+                proc = subprocess.run(
+                    [apm_bin, "targets", "--json"],
+                    cwd=tmp_root,
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                raise CatalogError(f"failed to validate apm.yml via apm: {exc}") from None
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout).strip()[:1000]
+                raise CatalogError(f"invalid YAML or schema in apm.yml:\n{detail}")
+            validated = True
+
+    if not validated:
+        raise CatalogError(
+            "cannot validate YAML syntax: neither PyYAML nor 'apm' is available"
+        )
+
+
 def run_apm_crosscheck(apm_text: str) -> str:
     """Run `apm lock` + `apm outdated --format json` in an isolated temp dir."""
-    apm_bin = shutil.which("apm")
+    apm_bin = _resolve_apm_bin()
     if not apm_bin:
         return "skipped (`apm` binary not found on PATH)"
 
@@ -1180,9 +1603,17 @@ def format_summary(
 
 def cmd_check(apm_file: Path, sources_file: Path) -> None:
     sources = load_catalog_sources(sources_file)
-    entries = parse_apm_yml(apm_file.read_text(encoding="utf-8"))
+    apm_text = apm_file.read_text(encoding="utf-8")
+    validate_apm_yaml(apm_text)
+    entries = parse_apm_yml(apm_text)
     matched = match_catalog_entries(sources, entries)
     print(f"ok: {len(matched)} catalog plugins verified")
+
+
+def cmd_local_skills(apm_file: Path) -> None:
+    apm_text = apm_file.read_text(encoding="utf-8")
+    for skill in parse_local_catalog_skills(apm_text):
+        print(skill)
 
 
 def cmd_update(
@@ -1196,6 +1627,9 @@ def cmd_update(
     base_sources_file: Path | None = None,
 ) -> int:
     sources = load_catalog_sources(sources_file)
+    old_names: set[str] | None = None
+    if base_sources_file is not None:
+        old_names = {s.name for s in load_catalog_sources(base_sources_file)}
     original_text = apm_file.read_text(encoding="utf-8")
     entries = parse_apm_yml(original_text)
     matched = match_catalog_entries(sources, entries)
@@ -1254,6 +1688,21 @@ def cmd_update(
                         )
                     )
                     continue
+                subpath_err = verify_subpath_exists(repo_dir, resolved_sha, source.path)
+                if subpath_err is not None:
+                    any_error = True
+                    any_blocked = True
+                    outcomes.append(
+                        BumpOutcome(
+                            source=source,
+                            old_sha=entry.ref,
+                            new_sha=entry.ref,
+                            resolved_ref=ref_label,
+                            status="unchanged",
+                            error=subpath_err,
+                        )
+                    )
+                    continue
                 extra_blocks: list[str] = []
                 if not is_ancestor_commit(repo_dir, entry.ref, resolved_sha):
                     kind = "diverged release or backport" if source.track == "tag" else "rewritten branch history"
@@ -1301,8 +1750,7 @@ def cmd_update(
     bumped_count = sum(1 for o in outcomes if o.status == "bumped")
     auto_merge = bumped_count > 0 and not any_blocked and not any_error
     names = {s.name for s in sources}
-    if base_sources_file is not None:
-        old_names = {s.name for s in load_catalog_sources(base_sources_file)}
+    if old_names is not None:
         title = classify_commit_title(old_names, names, bumped_count)
     else:
         title = "fix(catalog): bump pinned plugins" if bumped_count > 0 else ""
@@ -1332,6 +1780,9 @@ def main() -> int:
     check.add_argument("--apm-file", type=Path, default=APM_FILE)
     check.add_argument("--sources-file", type=Path, default=CATALOG_SOURCES_FILE)
 
+    local_skills = sub.add_parser("local-skills")
+    local_skills.add_argument("--apm-file", type=Path, default=APM_FILE)
+
     update = sub.add_parser("update")
     update.add_argument("--apm-file", type=Path, default=APM_FILE)
     update.add_argument("--sources-file", type=Path, default=CATALOG_SOURCES_FILE)
@@ -1346,6 +1797,9 @@ def main() -> int:
     try:
         if args.command == "check":
             cmd_check(args.apm_file, args.sources_file)
+            return 0
+        if args.command == "local-skills":
+            cmd_local_skills(args.apm_file)
             return 0
         return cmd_update(
             apm_file=args.apm_file,
