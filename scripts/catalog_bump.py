@@ -518,12 +518,15 @@ def _check_manifest_change(
 
 
 def _frontmatter_has_hooks(text: str, path: str) -> str | None:
-    # Split only on ASCII line endings so Unicode separators (\u2028, \u2029,
-    # \x85) cannot create phantom delimiter or key boundaries.
+    # Split only on ASCII LF (stripping trailing CR) and reject embedded CR or
+    # YAML 1.1 line separators (\x85, \u2028, \u2029) so alternate parsers
+    # cannot split a line into a hidden delimiter or `hooks:` key.
     lines = [line.removesuffix("\r") for line in text.split("\n")]
     if not lines or lines[0].rstrip(" \t") != "---":
         return f"{path}: missing YAML frontmatter"
     for line in lines[1:]:
+        if any(ch in line for ch in ("\r", "\x85", "\u2028", "\u2029")):
+            return f"{path}: embedded line separator in YAML frontmatter"
         if line.rstrip(" \t") in ("---", "..."):
             return None
         if line.strip() in ("---", "..."):
@@ -580,6 +583,9 @@ def evaluate_diff_entries(
 
         rel_path = entry.path
         if prefix:
+            if rel_path == subpath:
+                reasons.append(f"plugin subpath replaced by non-directory entry: {entry.path}")
+                continue
             if not rel_path.startswith(prefix):
                 continue
             rel_path = rel_path[len(prefix) :]
@@ -870,7 +876,7 @@ def cmd_update(
             )
 
     updated_text = rewrite_apm_yml_refs(original_text, updates)
-    if not dry_run and updates:
+    if not dry_run and updates and not any_error:
         apm_file.write_text(updated_text, encoding="utf-8")
 
     bumped_count = sum(1 for o in outcomes if o.status == "bumped")
@@ -878,7 +884,7 @@ def cmd_update(
     names = {s.name for s in sources}
     title = classify_commit_title(names, names, bumped_count)
 
-    crosscheck = None if skip_apm_crosscheck else run_apm_crosscheck(updated_text)
+    crosscheck = None if (skip_apm_crosscheck or any_error) else run_apm_crosscheck(updated_text)
     if summary_path:
         summary_path.write_text(format_summary(outcomes, auto_merge, crosscheck), encoding="utf-8")
     if auto_merge_flag:

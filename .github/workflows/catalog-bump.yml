@@ -85,11 +85,16 @@ jobs:
           git add apm.yml
           git commit --quiet --message "${title}"
           if [[ -n "${pr}" && "${auto_merge}" != "true" ]]; then
-            # Turn auto-merge off before pushing; abort if disabling fails.
+            # Turn auto-merge off before pushing; abort if disabling fails or state is unexpected.
             auto_enabled="$(gh pr view "${pr}" --json autoMergeRequest --jq '.autoMergeRequest != null')"
-            if [[ "${auto_enabled}" == "true" ]]; then
-              gh pr merge "${pr}" --disable-auto
-            fi
+            case "${auto_enabled}" in
+              true) gh pr merge "${pr}" --disable-auto ;;
+              false) ;;
+              *)
+                echo "Unexpected autoMergeRequest state: ${auto_enabled}" >&2
+                exit 1
+                ;;
+            esac
           fi
           git push --force-with-lease origin "${BUMP_BRANCH}"
           if [[ -n "${pr}" ]]; then

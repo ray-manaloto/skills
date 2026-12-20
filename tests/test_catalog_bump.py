@@ -156,8 +156,10 @@ class CatalogParsingTests(unittest.TestCase):
         self.assertNotIn("GITHUB_TOKEN", seen_envs[0])
 
     def test_cmd_update_fetch_failure_leaves_apm_yml_unchanged(self) -> None:
-        old_sha = "a" * 40
-        new_sha = "b" * 40
+        old_a = "a" * 40
+        new_a = "b" * 40
+        old_b = "c" * 40
+        new_b = "d" * 40
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             apm_file = tmp_path / "apm.yml"
@@ -166,20 +168,32 @@ class CatalogParsingTests(unittest.TestCase):
                 "name: demo\n"
                 "dependencies:\n"
                 "  apm:\n"
-                f"    - owner/demo#{old_sha}\n"
+                f"    - owner/good#{old_a}\n"
+                f"    - owner/bad#{old_b}\n"
             )
             apm_file.write_text(original, encoding="utf-8")
             sources_file.write_text(
-                '[[plugin]]\nname = "demo"\nrepo = "owner/demo"\ntrack = "tag"\n',
+                '[[plugin]]\nname = "good"\nrepo = "owner/good"\ntrack = "tag"\n\n'
+                '[[plugin]]\nname = "bad"\nrepo = "owner/bad"\ntrack = "tag"\n',
                 encoding="utf-8",
             )
+
+            def fake_resolve(source):
+                if source.name == "good":
+                    return (new_a, "v2.0.0")
+                return (new_b, "v2.0.0")
+
+            def fake_ensure(_cache, _work, repo, _shas):
+                if repo == "owner/good":
+                    return tmp_path
+                raise subprocess.CalledProcessError(128, ["git", "fetch"], stderr="boom")
+
             with (
-                mock.patch.object(cb, "resolve_plugin_ref", return_value=(new_sha, "v2.0.0")),
-                mock.patch.object(
-                    cb,
-                    "_ensure_repo_commits",
-                    side_effect=subprocess.CalledProcessError(128, ["git", "fetch"], stderr="boom"),
-                ),
+                mock.patch.object(cb, "resolve_plugin_ref", side_effect=fake_resolve),
+                mock.patch.object(cb, "_ensure_repo_commits", side_effect=fake_ensure),
+                mock.patch.object(cb, "is_ancestor_commit", side_effect=[False, True]),
+                mock.patch.object(cb, "inspect_plugin_diff", return_value=[]),
+                mock.patch.object(cb, "run_apm_crosscheck") as mock_xcheck,
             ):
                 rc = cb.cmd_update(
                     apm_file=apm_file,
@@ -188,10 +202,11 @@ class CatalogParsingTests(unittest.TestCase):
                     summary_path=None,
                     auto_merge_flag=None,
                     title_file=None,
-                    skip_apm_crosscheck=True,
+                    skip_apm_crosscheck=False,
                 )
             self.assertEqual(rc, 1)
             self.assertEqual(apm_file.read_text(encoding="utf-8"), original)
+            mock_xcheck.assert_not_called()
 
     def test_cmd_update_diverged_tag_blocks_auto_merge(self) -> None:
         old_sha = "a" * 40
@@ -393,10 +408,20 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
         new_sha = _commit(self.repo, {"skills/demo/skill.md": hook_skill}, "lowercase skill.md")
         self.assertTrue(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""))
 
-        _git(self.repo, "checkout", "-q", "-B", "skill-unicode-sep", self.base)
-        unicode_skill = "---\nname: demo\u2028---\ndescription: Demo\n"
-        new_sha = _commit(self.repo, {"skills/demo/SKILL.md": unicode_skill}, "unicode sep")
-        self.assertTrue(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""))
+        for idx, (label, payload) in enumerate(
+            (
+                ("bare-cr", "---\nname: demo\rhooks:\r  PreToolUse: []\n---\n"),
+                ("u2028", "---\nname: demo\u2028hooks:\u2028  PreToolUse: []\n---\n"),
+                ("u2029", "---\nname: demo\u2029hooks:\u2029  PreToolUse: []\n---\n"),
+                ("nel", "---\nname: demo\x85hooks:\x85  PreToolUse: []\n---\n"),
+                ("nested-cr", "---\nname: demo\n  x\rhooks: []\n---\n"),
+            )
+        ):
+            with self.subTest(sep=label):
+                _git(self.repo, "checkout", "-q", "-B", f"skill-sep-{idx}", self.base)
+                new_sha = _commit(self.repo, {"skills/demo/SKILL.md": payload}, f"sep {label}")
+                reasons = cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")
+                self.assertTrue(any("embedded line separator" in r for r in reasons), reasons)
 
         _git(self.repo, "checkout", "-q", "-B", "skill-unclosed", self.base)
         new_sha = _commit(self.repo, {"skills/demo/SKILL.md": "---\nname: demo\n"}, "unclosed")
@@ -444,6 +469,12 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             "sub script",
         )
         self.assertTrue(cb.inspect_plugin_diff(self.repo, sub_base, sub_bad, "plugin"))
+
+        sub_replaced_entries = [
+            cb.DiffEntry(old_mode="000000", new_mode="100755", status="A", path="plugin")
+        ]
+        reasons = cb.evaluate_diff_entries(self.repo, sub_base, sub_bad, "plugin", sub_replaced_entries)
+        self.assertTrue(any("non-directory entry" in r for r in reasons), reasons)
 
     def test_fails_closed_on_missing_commit(self) -> None:
         reasons = cb.inspect_plugin_diff(self.repo, self.base, "f" * 40, "")
