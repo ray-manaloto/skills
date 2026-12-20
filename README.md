@@ -64,6 +64,37 @@ Antigravity CLI installs it from the URL (`agy plugin install https://github.com
 
 The plugin has no `version`, so clients follow the latest commit.
 
+## APM catalog
+
+[`catalog/apm.yml`](catalog/apm.yml) provides a versioned
+[Agent Package Manager (APM)](https://github.com/microsoft/apm) catalog for
+consumers that install pinned plugins, skills, and the uniform `browse` MCP
+server:
+
+```yaml
+dependencies:
+  apm:
+    - ray-manaloto/skills/catalog#vX.Y.Z
+```
+
+The catalog manifest lives under `catalog/` rather than at the repository root
+so its same-repository dependencies (`skills/codeql`, `skills/shipkit` via
+`git: parent`, and `../plugins/fleet-agents` with `targets: [claude]`)
+materialize as non-overlapping siblings under `apm_modules/ray-manaloto/skills/`
+without tripping APM's `content_hash` check on nested `.apm-pin` markers.
+
+MCP-bearing plugins (`coderabbit`, `graphify`, `greptile`, `repowise`) stay out
+of this catalog and are pinned directly at depth 1 in consumer manifests.
+
+Per-plugin tracking modes live in [`catalog-sources.toml`](catalog-sources.toml)
+(`track = "tag"` or `track = "branch"`), separate from `sources.toml`.
+[`catalog-bump.yml`](.github/workflows/catalog-bump.yml) runs hourly using
+[`scripts/catalog_bump.py`](scripts/catalog_bump.py) (with a fail-closed diff
+guard and anti-downgrade check), and
+[`release.yml`](.github/workflows/release.yml) cuts semver tags through
+`semantic-release` only when catalog commits land (`chore:` commits such as
+`sync.yml` produce no release).
+
 ## Updates
 
 [`sync.yml`](.github/workflows/sync.yml) runs daily. It resolves each

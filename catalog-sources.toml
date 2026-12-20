@@ -1,0 +1,59 @@
+[[plugin]]
+name = "clangd-lsp"
+repo = "anthropics/claude-plugins-official"
+path = "plugins/clangd-lsp"
+track = "branch"
+branch = "main"
+
+[[plugin]]
+name = "codex"
+repo = "openai/codex-plugin-cc"
+path = "plugins/codex"
+track = "tag"
+
+[[plugin]]
+name = "egm"
+repo = "google/elephant-goldfish-model"
+track = "branch"
+branch = "main"
+
+[[plugin]]
+name = "gemini-skills"
+repo = "google-gemini/gemini-skills"
+track = "branch"
+branch = "main"
+
+[[plugin]]
+name = "hyperresearch"
+repo = "jordan-gibbs/hyperresearch"
+track = "tag"
+
+[[plugin]]
+name = "last30days"
+repo = "mvanhorn/last30days-skill"
+track = "tag"
+
+[[plugin]]
+name = "mattpocock-skills"
+repo = "mattpocock/skills"
+track = "branch"
+branch = "main"
+
+[[plugin]]
+name = "planning-with-files"
+repo = "OthmanAdi/planning-with-files"
+track = "tag"
+
+[[plugin]]
+name = "plugin-dev"
+repo = "anthropics/claude-plugins-official"
+path = "plugins/plugin-dev"
+track = "branch"
+branch = "main"
+
+[[plugin]]
+name = "tokeneconomizer"
+repo = "microsoft/TokenEconomizer"
+path = "plugin"
+track = "branch"
+branch = "main"

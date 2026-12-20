@@ -1,0 +1,14 @@
+# ref: https://mise.jdx.dev/configuration.html
+#:schema https://mise.jdx.dev/schema/mise.json
+
+min_version = "2026.12.14"
+
+[tools]
+apm = { version = "1.0.0", minimum_release_age = "0s" }
+# required for npm:semantic-release
+node = "26.15.1"
+"npm:semantic-release" = "26.0.3"
+
+[settings]
+lockfile = true
+lockfile_platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
