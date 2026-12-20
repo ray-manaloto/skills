@@ -51,8 +51,8 @@ local const gateSteps: Mapping<String, Step | Group> = new {
     check = "python3 scripts/check_catalog_bump_workflow.py"
   }
   ["sync-workflow-uses-local-skills"] = new Step {
-    glob = List(".github/workflows/sync.yml")
-    check = #"grep -vE '^[[:space:]]*#' .github/workflows/sync.yml | grep -q 'scripts/catalog_bump\.py local-skills'"#
+    // No glob filter: must fail even if .github/workflows/sync.yml is deleted.
+    check = #"test -f .github/workflows/sync.yml && grep -vE '^[[:space:]]*#' .github/workflows/sync.yml | grep -q 'scripts/catalog_bump\.py local-skills'"#
   }
   ["releaserc-scopes"] = new Step {
     glob = List(".releaserc.json", "scripts/check_releaserc.py")

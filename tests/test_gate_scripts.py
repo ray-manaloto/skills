@@ -132,8 +132,21 @@ class ApmAuditGateHelperTests(unittest.TestCase):
         self.assertIn('    - path: "../skills/codeql"\n      targets: [claude]\n', out)
         self.assertIn('    - path: "../skills/shipkit"\n', out)
         self.assertIn("owner/remote#", out)
-        # Non-apm section must be left untouched.
+        # Non-apm section and nested keys deeper than item_indent + 2 must be left untouched.
         self.assertIn("  mcp:\n    - git: parent\n      path: skills/not-apm\n", out)
+
+    def test_snapshot_rejects_symlinked_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            cat = root / "catalog"
+            cat.mkdir(parents=True)
+            outside = tmp_path / "outside.yml"
+            outside.write_text("sentinel: untouched\n", encoding="utf-8")
+            (cat / "apm.yml").symlink_to(outside)
+            with self.assertRaises(ValueError):
+                aag._snapshot_catalog_repo(root, cat, tmp_path / "snap")
+            self.assertEqual(outside.read_text(encoding="utf-8"), "sentinel: untouched\n")
 
 
 class CheckReleasercHelperTests(unittest.TestCase):
@@ -210,8 +223,16 @@ class CheckReleasercHelperTests(unittest.TestCase):
         self.assertTrue(any("preset" in e for e in self._write_and_check(cfg)))
 
         cfg = self._valid_config()
-        cfg["plugins"][0][1]["parserOpts"]["breakingHeaderPattern"] = True
-        self.assertTrue(any("non-empty string" in e for e in self._write_and_check(cfg)))
+        cfg["plugins"][0][1]["parserOpts"]["breakingHeaderPattern"] = "bad-pattern"
+        self.assertTrue(any("parserOpts" in e for e in self._write_and_check(cfg)))
+
+        cfg = self._valid_config()
+        cfg["plugins"][0][1]["parserOpts"]["noteKeywords"] = ["CUSTOM"]
+        self.assertTrue(any("parserOpts" in e for e in self._write_and_check(cfg)))
+
+        cfg = self._valid_config()
+        cfg["preset"] = "conventionalcommits"
+        self.assertTrue(any("top-level key" in e for e in self._write_and_check(cfg)))
 
         cfg = self._valid_config()
         cfg["plugins"].append("@semantic-release/commit-analyzer")

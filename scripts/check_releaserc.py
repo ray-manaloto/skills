@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 RELEASERC = ROOT / ".releaserc.json"
 ALLOWED_SCOPES = frozenset({"catalog", "skills", "fleet-agents"})
 EXPECTED_NEG_GLOB = "!(catalog|skills|fleet-agents)"
+EXPECTED_BREAKING_PATTERN = r"^(\w*)(?:\((.*)\))?!: (.*)$"
 
 
 def check_releaserc(path: Path = RELEASERC) -> list[str]:
@@ -25,8 +26,9 @@ def check_releaserc(path: Path = RELEASERC) -> list[str]:
         return [f"failed to parse {path.name}: {exc}"]
     if not isinstance(data, dict):
         return [f"{path.name} root must be a JSON object"]
-    if "extends" in data:
-        errors.append("top-level 'extends' is disallowed (may override releaseRules)")
+    extra_top = sorted(set(data.keys()) - {"plugins"})
+    if extra_top:
+        errors.append(f"unexpected top-level key(s) disallowed (may alter release matching): {extra_top}")
     plugins = data.get("plugins")
     if not isinstance(plugins, list):
         return [*errors, f"{path.name} must contain a 'plugins' array"]
@@ -52,9 +54,14 @@ def check_releaserc(path: Path = RELEASERC) -> list[str]:
             errors.append(f"commit-analyzer option {forbidden!r} is disallowed (may alter rule matching)")
 
     parser_opts = analyzer_cfg.get("parserOpts")
-    breaking_pattern = parser_opts.get("breakingHeaderPattern") if isinstance(parser_opts, dict) else None
-    if not isinstance(breaking_pattern, str) or not breaking_pattern.strip():
-        errors.append("commit-analyzer parserOpts.breakingHeaderPattern must be a non-empty string")
+    if (
+        not isinstance(parser_opts, dict)
+        or set(parser_opts.keys()) != {"breakingHeaderPattern"}
+        or parser_opts.get("breakingHeaderPattern") != EXPECTED_BREAKING_PATTERN
+    ):
+        errors.append(
+            f"commit-analyzer parserOpts must be exactly {{'breakingHeaderPattern': {EXPECTED_BREAKING_PATTERN!r}}}"
+        )
 
     rules = analyzer_cfg.get("releaseRules")
     if not isinstance(rules, list) or not rules:

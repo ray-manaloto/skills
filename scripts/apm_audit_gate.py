@@ -222,9 +222,12 @@ def _rewrite_parent_deps_to_local(apm_text: str) -> str:
         git_val: str | None = None
         path_val: str | None = None
         for idx, bline in enumerate(block_lines):
+            raw_indent = len(bline) - len(bline.lstrip(" "))
             body = bline.lstrip(" ")
             if idx == 0:
                 body = body[2:].lstrip(" ")
+            elif raw_indent != item_indent + 2:
+                continue
             if not body.strip() or body.lstrip().startswith("#"):
                 continue
             if ":" not in body:
@@ -286,6 +289,8 @@ def _snapshot_catalog_repo(root: Path, catalog_dir: Path, dest: Path) -> Path:
         shutil.copytree(catalog_dir, dest / "catalog", symlinks=True)
 
     snap_manifest = dest / "catalog" / "apm.yml"
+    if snap_manifest.is_symlink() or not snap_manifest.is_file():
+        raise ValueError(f"refusing to rewrite non-regular or symlinked catalog manifest: {snap_manifest}")
     snap_manifest.write_text(
         _rewrite_parent_deps_to_local(snap_manifest.read_text(encoding="utf-8")),
         encoding="utf-8",
@@ -331,7 +336,11 @@ def run_gate(root: Path, catalog_dir: Path, targets: list[str]) -> int:
 
     with tempfile.TemporaryDirectory(prefix="apm-audit-gate-") as tmp:
         tmp_path = Path(tmp)
-        snap_catalog = _snapshot_catalog_repo(root, catalog_dir, tmp_path / "repo")
+        try:
+            snap_catalog = _snapshot_catalog_repo(root, catalog_dir, tmp_path / "repo")
+        except (OSError, ValueError) as exc:
+            print(f"error: failed to prepare isolated catalog snapshot: {exc}", file=sys.stderr)
+            return 1
         fake_home = tmp_path / "home"
         apm_home = fake_home / ".apm"
         apm_home.mkdir(parents=True)
