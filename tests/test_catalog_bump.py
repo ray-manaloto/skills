@@ -508,11 +508,21 @@ class CatalogParsingTests(unittest.TestCase):
         self.assertIn(marker, workflow)
         after = workflow.split(marker, 1)[1]
         step_script = "\n".join(
-            line[10:] for line in after.split("        run: |\n", 1)[1].splitlines() if line.startswith("          ")
+            line[10:]
+            for line in after.split("        run: |\n", 1)[1].splitlines()
+            if line.startswith("          ")
         )
         self.assertIn("git ls-remote --heads origin", step_script)
-        for existing_remote in (True, False):
-            with self.subTest(existing_remote=existing_remote), tempfile.TemporaryDirectory() as tmp:
+        self.assertIn("verify_bot_owned_tip", step_script)
+
+        cases = (
+            ("fresh_branch", False, "", "ok"),
+            ("unowned_human_branch", True, "", "refuse"),
+            ("orphan_bot_branch_recovery", True, "", "recover"),
+            ("open_pr_with_maintainer_commit", True, "7", "refuse_pr"),
+        )
+        for name, existing_remote, pr_num, expect in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 origin = tmp_path / "origin.git"
                 work = tmp_path / "work"
@@ -530,11 +540,65 @@ class CatalogParsingTests(unittest.TestCase):
                 _git(work, "push", "-q", "origin", "main")
 
                 existing_sha = ""
+                compare_payload = json.dumps({"ahead_by": 0, "commits": []})
                 if existing_remote:
                     _git(work, "checkout", "-q", "-b", "catalog/bump")
-                    (work / "human.txt").write_text("do not overwrite\n", encoding="utf-8")
-                    _git(work, "add", "--", "human.txt")
-                    _git(work, "commit", "-q", "-m", "human branch")
+                    if expect == "recover":
+                        (work / "catalog" / "apm.yml").write_text("v1.5\n", encoding="utf-8")
+                        _git(work, "add", "--", "catalog/apm.yml")
+                        _git(work, "commit", "-q", "-m", "bot bump")
+                        compare_payload = json.dumps(
+                            {
+                                "ahead_by": 1,
+                                "commits": [
+                                    {
+                                        "parents": [{"sha": "0" * 40}],
+                                        "author": {"type": "Bot", "login": "sync-app[bot]"},
+                                        "committer": {"type": "Bot", "login": "sync-app[bot]"},
+                                        "commit": {
+                                            "author": {"email": "42+sync-app[bot]@users.noreply.github.com"},
+                                            "committer": {"email": "42+sync-app[bot]@users.noreply.github.com"},
+                                        },
+                                    }
+                                ],
+                            }
+                        )
+                    elif expect == "refuse_pr":
+                        (work / "catalog" / "apm.yml").write_text("v1.5\n", encoding="utf-8")
+                        _git(work, "add", "--", "catalog/apm.yml")
+                        _git(work, "commit", "-q", "-m", "bot bump")
+                        (work / "catalog" / "apm.yml").write_text("v1.6\n", encoding="utf-8")
+                        _git(work, "add", "--", "catalog/apm.yml")
+                        _git(work, "commit", "-q", "-m", "maintainer tweak")
+                        compare_payload = json.dumps(
+                            {
+                                "ahead_by": 2,
+                                "commits": [
+                                    {
+                                        "parents": [{"sha": "0" * 40}],
+                                        "author": {"type": "Bot", "login": "sync-app[bot]"},
+                                        "committer": {"type": "Bot", "login": "sync-app[bot]"},
+                                        "commit": {
+                                            "author": {"email": "42+sync-app[bot]@users.noreply.github.com"},
+                                            "committer": {"email": "42+sync-app[bot]@users.noreply.github.com"},
+                                        },
+                                    },
+                                    {
+                                        "parents": [{"sha": "1" * 40}],
+                                        "author": {"type": "User", "login": "maintainer"},
+                                        "committer": {"type": "User", "login": "maintainer"},
+                                        "commit": {
+                                            "author": {"email": "m@example.invalid"},
+                                            "committer": {"email": "m@example.invalid"},
+                                        },
+                                    },
+                                ],
+                            }
+                        )
+                    else:
+                        (work / "human.txt").write_text("do not overwrite\n", encoding="utf-8")
+                        _git(work, "add", "--", "human.txt")
+                        _git(work, "commit", "-q", "-m", "human branch")
                     _git(work, "push", "-q", "origin", "catalog/bump")
                     existing_sha = _git(origin, "rev-parse", "refs/heads/catalog/bump")
                     _git(work, "checkout", "-q", "main")
@@ -545,6 +609,7 @@ class CatalogParsingTests(unittest.TestCase):
                 (runner_tmp / "title").write_text("fix(catalog): bump pinned plugins\n", encoding="utf-8")
                 (runner_tmp / "auto-merge").write_text("false\n", encoding="utf-8")
                 (runner_tmp / "summary.md").write_text("summary\n", encoding="utf-8")
+                (runner_tmp / "compare.json").write_text(compare_payload, encoding="utf-8")
 
                 gh_stub = bin_dir / "gh"
                 gh_log = tmp_path / "gh.log"
@@ -552,8 +617,9 @@ class CatalogParsingTests(unittest.TestCase):
                     "#!/usr/bin/env bash\n"
                     f"echo \"$*\" >> '{gh_log}'\n"
                     "case \"$1 $2\" in\n"
-                    "  'pr list') exit 0 ;;\n"
+                    f"  'pr list') echo '{pr_num}' ;;\n"
                     "  'api /users/'*) echo 42 ;;\n"
+                    f"  'api /repos/'*) cat '{runner_tmp / 'compare.json'}' ;;\n"
                     "  'auth setup-git') exit 0 ;;\n"
                     "  'pr create') exit 0 ;;\n"
                     "  *) exit 0 ;;\n"
@@ -566,6 +632,7 @@ class CatalogParsingTests(unittest.TestCase):
                     "PATH": f"{bin_dir}:{os.environ['PATH']}",
                     "BUMP_BRANCH": "catalog/bump",
                     "APP_SLUG": "sync-app",
+                    "REPO_FULL_NAME": "ray-manaloto/skills",
                     "RUNNER_TEMP": str(runner_tmp),
                 }
                 proc = subprocess.run(
@@ -576,9 +643,9 @@ class CatalogParsingTests(unittest.TestCase):
                     text=True,
                     check=False,
                 )
-                if existing_remote:
+                if expect in ("refuse", "refuse_pr"):
                     self.assertNotEqual(proc.returncode, 0)
-                    self.assertIn("Refusing to overwrite existing remote branch", proc.stderr)
+                    self.assertIn("Refusing to overwrite", proc.stderr)
                     self.assertEqual(
                         _git(origin, "rev-parse", "refs/heads/catalog/bump"),
                         existing_sha,
@@ -586,7 +653,97 @@ class CatalogParsingTests(unittest.TestCase):
                 else:
                     self.assertEqual(proc.returncode, 0, proc.stderr)
                     self.assertIn("pr create", gh_log.read_text(encoding="utf-8"))
-                    self.assertTrue(_git(origin, "rev-parse", "refs/heads/catalog/bump"))
+                    if expect == "recover":
+                        self.assertIn("Recovering orphaned bot-owned branch", proc.stdout)
+                    self.assertNotEqual(
+                        _git(origin, "rev-parse", "refs/heads/catalog/bump"),
+                        existing_sha,
+                    )
+
+    def test_strip_yaml_scalar_quoted_with_inline_comment(self) -> None:
+        self.assertEqual(cb._strip_yaml_scalar('"../skills/extra" # local skill'), "../skills/extra")
+        self.assertEqual(cb._strip_yaml_scalar("'parent' # repo-local"), "parent")
+        self.assertEqual(cb._strip_yaml_scalar("foo # comment"), "foo")
+        text = (
+            "name: demo\n"
+            "dependencies:\n"
+            "  apm:\n"
+            '    - path: "skills/quoted" # comment\n'
+            '      git: "parent" # repo-local\n'
+            "    - '../skills/single' # single quoted\n"
+        )
+        self.assertEqual(cb.parse_local_catalog_skills(text), ["quoted", "single"])
+
+    def test_validate_local_catalog_deps_rejects_missing_and_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog_dir = root / "catalog"
+            catalog_dir.mkdir()
+            (root / "skills" / "ok").mkdir(parents=True)
+            apm_file = catalog_dir / "apm.yml"
+            missing_text = (
+                "name: demo\nversion: 1.0.0\ndependencies:\n  apm:\n"
+                "    - git: parent\n      path: skills/nonexistent\n"
+                f"    - owner/remote#{'a' * 40}\n"
+            )
+            apm_file.write_text(missing_text, encoding="utf-8")
+            with self.assertRaises(cb.CatalogError) as ctx:
+                cb.validate_local_catalog_deps(apm_file, missing_text)
+            self.assertIn("does not exist", str(ctx.exception))
+
+            (root / "skills" / "sym").symlink_to(root / "skills" / "ok")
+            sym_text = (
+                "name: demo\nversion: 1.0.0\ndependencies:\n  apm:\n"
+                "    - git: parent\n      path: skills/sym\n"
+            )
+            with self.assertRaises(cb.CatalogError) as ctx:
+                cb.validate_local_catalog_deps(apm_file, sym_text)
+            self.assertIn("symlink", str(ctx.exception))
+
+    def test_cmd_update_emits_sanitized_per_source_error_to_stderr(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        old_sha = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            apm_file = tmp_path / "apm.yml"
+            sources_file = tmp_path / "catalog-sources.toml"
+            apm_file.write_text(
+                f"name: demo\ndependencies:\n  apm:\n    - owner/broken#{old_sha}\n",
+                encoding="utf-8",
+            )
+            sources_file.write_text(
+                '[[plugin]]\nname = "broken"\nrepo = "owner/broken"\ntrack = "tag"\n',
+                encoding="utf-8",
+            )
+            fake_user = "not-" + "a-user"
+            fake_pass = "not-" + "a-secret"
+            buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    cb,
+                    "resolve_plugin_ref",
+                    side_effect=cb.CatalogError(
+                        f"failed https://{fake_user}:{fake_pass}@example.invalid/repo"
+                    ),
+                ),
+                redirect_stderr(buf),
+            ):
+                rc = cb.cmd_update(
+                    apm_file=apm_file,
+                    sources_file=sources_file,
+                    dry_run=True,
+                    summary_path=None,
+                    auto_merge_flag=None,
+                    title_file=None,
+                    skip_apm_crosscheck=True,
+                )
+            self.assertEqual(rc, 1)
+            err_out = buf.getvalue()
+            self.assertIn("broken (owner/broken)", err_out)
+            self.assertNotIn(f"{fake_user}:{fake_pass}@", err_out)
+            self.assertIn("***@", err_out)
 
     def test_classify_commit_title(self) -> None:
         self.assertEqual(cb.classify_commit_title({"a", "b"}, {"a", "b"}, 0), "")
@@ -1145,15 +1302,74 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
         reasons = cb.inspect_plugin_diff(self.repo, col_base, col_next, "plugin")
         self.assertTrue(any("traversal after path segment" in r for r in reasons), reasons)
 
+    def test_frontmatter_rejects_malformed_yaml_and_bypasses(self) -> None:
+        bad_skills = (
+            ("unterminated_list", "---\nname: demo\ndescription: [unterminated\n---\n\n# Demo\n"),
+            ("unterminated_quote", '---\nname: demo\ndescription: "unterminated\n---\n\n# Demo\n'),
+            ("unquoted_colon", "---\nname: demo\ndescription: a: b\n---\n\n# Demo\n"),
+            ("duplicate_key", "---\nname: demo\nname: other\ndescription: ok\n---\n\n# Demo\n"),
+        )
+        for label, payload in bad_skills:
+            with self.subTest(case=label):
+                err = cb._check_frontmatter(payload, f"SKILL.md ({label})", require_frontmatter=True)
+                self.assertIsNotNone(err, f"expected frontmatter rejection for {label}")
+
+        bad_non_skill = (
+            ("cr_only", "---\rallowed-tools: Bash\r---\r# body\r"),
+            ("u2028", "---\u2028allowed-tools: Bash\u2028---\u2028# body\n"),
+            ("yaml_directive", "%YAML 1.2\n---\nallowed-tools: Bash\n---\n"),
+            ("opening_comment", "--- # hdr\nallowed-tools: Bash\n---\n"),
+        )
+        for label, payload in bad_non_skill:
+            with self.subTest(case=label):
+                err = cb._check_frontmatter(payload, f"agents/a.md ({label})", require_frontmatter=False)
+                self.assertIsNotNone(err, f"expected non-skill frontmatter rejection for {label}")
+
+        good_block = "---\nname: demo\ndescription: |\n  Line 1\n  Line 2\n---\n\n# Demo\n"
+        self.assertIsNone(cb._check_frontmatter(good_block, "SKILL.md", require_frontmatter=True))
+
+    def test_shell_injection_re_catches_punctuation_and_blockquotes(self) -> None:
+        for snippet in (
+            "(!`id`)",
+            ">!`id`",
+            "|!`id`|",
+            "**!`id`**",
+            "> ```!\nid\n```",
+            "- ```!\nid\n```",
+            "````!\nid\n````",
+        ):
+            with self.subTest(snippet=snippet):
+                self.assertIsNotNone(cb.SHELL_INJECTION_RE.search(snippet), snippet)
+
+    def test_blocks_compose_override_and_pnpm_workspace_and_invalid_yaml_data(self) -> None:
+        for rel, content in (
+            ("examples/docker-compose.override.yml", "services: {}\n"),
+            ("docs/compose.dev.yml", "services: {}\n"),
+            ("examples/pnpm-workspace.yaml", "packages: []\n"),
+            ("skills/demo/references/bad.yaml", "items: [1, 2\n"),
+        ):
+            with self.subTest(rel=rel):
+                branch = f"yamlblk-{rel.replace('/', '-').replace('.', '-')}"
+                _git(self.repo, "checkout", "-q", "-B", branch, self.base)
+                new_sha = _commit(self.repo, {rel: content}, f"add {rel}")
+                reasons = cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")
+                self.assertTrue(reasons, f"expected block for {rel}")
+
     def test_extract_candidate_paths_edge_cases(self) -> None:
         for cmd in (
             "python3 $CLAUDE_PLUGIN_ROOT/../shared/run.py",
             "bash -c 'python3 ${CLAUDE_PLUGIN_ROOT}/../shared/run.py'",
             "tool --script=${CLAUDE_PLUGIN_ROOT}/../shared/run.py",
+            "POLICY=${CLAUDE_PLUGIN_ROOT}/../shared/policy.json python3 run.py",
+            "cat ${CLAUDE_SKILL_DIR}/../shared/policy.json;",
+            "cat <${CLAUDE_PROJECT_DIR}/../shared/policy.json",
         ):
             with self.subTest(cmd=cmd):
                 cands, reasons = cb._extract_candidate_paths(cmd, ["plugin"])
-                self.assertIn("shared/run.py", cands, (cands, reasons))
+                self.assertTrue(
+                    {"shared/run.py", "shared/policy.json"} & cands,
+                    (cands, reasons),
+                )
                 self.assertEqual(reasons, [])
 
         cands, reasons = cb._extract_candidate_paths("../", ["plugin"])

@@ -61,8 +61,9 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          REPO_FULL_NAME: ${{ github.repository }}
         run: |
-          pr="$(gh pr list --head "${BUMP_BRANCH}" --state open --json number,isCrossRepository,author \
+          pr="$(gh pr list --head "${BUMP_BRANCH}" --state open --limit 100 --json number,isCrossRepository,author \
             --jq "[.[] | select(.isCrossRepository == false and .author.is_bot == true and (.author.login == \"app/${APP_SLUG}\" or .author.login == \"${APP_SLUG}[bot]\"))][0].number // empty")"
           if git diff --quiet -- catalog/apm.yml; then
             echo "Catalog pins unchanged."
@@ -80,15 +81,71 @@ jobs:
           } > "${RUNNER_TEMP}/body.md"
           gh auth setup-git
           bot_id="$(gh api "/users/${APP_SLUG}%5Bbot%5D" --jq .id)"
-          git config user.name "${APP_SLUG}[bot]"
-          git config user.email "${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com"
+          bot_name="${APP_SLUG}[bot]"
+          bot_email="${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com"
+          git config user.name "${bot_name}"
+          git config user.email "${bot_email}"
+
+          verify_bot_owned_tip() {
+            local oid="$1"
+            local changed_files
+            changed_files="$(git diff-tree --no-commit-id --name-only -r "${oid}")"
+            if [[ "${changed_files}" != "catalog/apm.yml" ]]; then
+              echo "Refusing to overwrite ${BUMP_BRANCH}: tip ${oid} touches files other than catalog/apm.yml." >&2
+              return 1
+            fi
+            local compare_json
+            compare_json="$(gh api "/repos/${REPO_FULL_NAME}/compare/main...${oid}")"
+            local is_bot_only
+            is_bot_only="$(printf '%s' "${compare_json}" | python3 -c '
+          import json, sys
+          slug, email = sys.argv[1], sys.argv[2]
+          d = json.load(sys.stdin)
+          commits = d.get("commits") or []
+          if d.get("ahead_by") != 1 or len(commits) != 1:
+              print("false")
+              raise SystemExit(0)
+          c = commits[0]
+          parents = c.get("parents") or []
+          author = c.get("author") or {}
+          committer = c.get("committer") or {}
+          commit_meta = c.get("commit") or {}
+          logins = {f"{slug}[bot]", f"app/{slug}"}
+          ok = (
+              len(parents) == 1
+              and author.get("type") == "Bot"
+              and committer.get("type") == "Bot"
+              and author.get("login") in logins
+              and committer.get("login") in logins
+              and (commit_meta.get("author") or {}).get("email") == email
+              and (commit_meta.get("committer") or {}).get("email") == email
+          )
+          print("true" if ok else "false")
+          ' "${APP_SLUG}" "${bot_email}")"
+            if [[ "${is_bot_only}" != "true" ]]; then
+              echo "Refusing to overwrite ${BUMP_BRANCH}: tip ${oid} is not a single verified bot-only commit." >&2
+              return 1
+            fi
+          }
+
+          has_remote=false
+          remote_oid=""
           if [[ -n "${pr}" ]]; then
-            git fetch origin "${BUMP_BRANCH}"
+            git fetch origin "refs/heads/${BUMP_BRANCH}:refs/remotes/origin/${BUMP_BRANCH}"
+            remote_oid="$(git rev-parse "refs/remotes/origin/${BUMP_BRANCH}")"
+            verify_bot_owned_tip "${remote_oid}"
+            has_remote=true
           else
             existing_ref="$(git ls-remote --heads origin "refs/heads/${BUMP_BRANCH}")"
             if [[ -n "${existing_ref}" ]]; then
-              echo "Refusing to overwrite existing remote branch ${BUMP_BRANCH} without a verified open bot-owned PR." >&2
-              exit 1
+              git fetch origin "refs/heads/${BUMP_BRANCH}:refs/remotes/origin/${BUMP_BRANCH}"
+              remote_oid="$(git rev-parse "refs/remotes/origin/${BUMP_BRANCH}")"
+              if ! verify_bot_owned_tip "${remote_oid}"; then
+                echo "Refusing to overwrite existing remote branch ${BUMP_BRANCH} without verified bot-only ownership." >&2
+                exit 1
+              fi
+              echo "Recovering orphaned bot-owned branch ${BUMP_BRANCH} (${remote_oid})."
+              has_remote=true
             fi
           fi
           git switch --create "${BUMP_BRANCH}"
@@ -106,11 +163,10 @@ jobs:
                 ;;
             esac
           fi
-          if [[ -n "${pr}" ]]; then
+          if [[ "${has_remote}" == "true" ]]; then
             remote_tree="$(git rev-parse --verify "refs/remotes/origin/${BUMP_BRANCH}^{tree}")"
             local_tree="$(git rev-parse "HEAD^{tree}")"
             if [[ "${remote_tree}" != "${local_tree}" ]]; then
-              remote_oid="$(git rev-parse "refs/remotes/origin/${BUMP_BRANCH}")"
               git push --force-with-lease="refs/heads/${BUMP_BRANCH}:${remote_oid}" origin "${BUMP_BRANCH}"
             else
               echo "Remote ${BUMP_BRANCH} tree already matches; skipping force-push."
@@ -126,5 +182,6 @@ jobs:
           fi
           # Only changes that pass the fail-closed diff guard merge automatically.
           if [[ "${auto_merge}" == "true" ]]; then
-            gh pr merge "${BUMP_BRANCH}" --auto --squash
+            merge_target="${pr:-${BUMP_BRANCH}}"
+            gh pr merge "${merge_target}" --auto --squash
           fi
