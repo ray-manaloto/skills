@@ -47,13 +47,24 @@ jobs:
           permission-pull-requests: write
 
       - name: Resolve upstream plugin pins and inspect diffs
+        id: resolve
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: >-
-          python3 scripts/catalog_bump.py update
-          --summary "${RUNNER_TEMP}/summary.md"
-          --auto-merge-flag "${RUNNER_TEMP}/auto-merge"
-          --title-file "${RUNNER_TEMP}/title"
+        run: |
+          set +e
+          python3 scripts/catalog_bump.py update \
+            --summary "${RUNNER_TEMP}/summary.md" \
+            --auto-merge-flag "${RUNNER_TEMP}/auto-merge" \
+            --title-file "${RUNNER_TEMP}/title"
+          rc=$?
+          set -e
+          if [[ "${rc}" -eq 2 ]]; then
+            echo "broken_subpaths=true" >> "${GITHUB_OUTPUT}"
+          elif [[ "${rc}" -ne 0 ]]; then
+            exit "${rc}"
+          else
+            echo "broken_subpaths=false" >> "${GITHUB_OUTPUT}"
+          fi
 
       - name: Validate updated catalog manifest
         run: python3 scripts/catalog_bump.py check
@@ -288,3 +299,9 @@ jobs:
             merge_target="${pr:-${BUMP_BRANCH}}"
             gh pr merge "${merge_target}" --auto --squash --match-head-commit "${expected_head}"
           fi
+
+      - name: Fail if any pinned upstream subpath is missing
+        if: ${{ steps.resolve.outputs.broken_subpaths == 'true' }}
+        run: |
+          echo "One or more pinned catalog subpaths are missing upstream; see job summary for details." >&2
+          exit 1

@@ -32,6 +32,8 @@ dependencies:
       path: skills/codeql
     - git: parent
       path: skills/shipkit
+    - git: parent
+      path: plugins/openai-platform-api-key
     - path: ../plugins/fleet-agents
       targets: [claude]
   mcp:

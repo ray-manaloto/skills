@@ -2176,6 +2176,16 @@ def cmd_update(
     if title_file:
         title_file.write_text(f"{title}\n" if title else "", encoding="utf-8")
 
+    broken_subpaths = [o for o in outcomes if o.status == "broken-subpath"]
+    step_summary_env = os.environ.get("GITHUB_STEP_SUMMARY")
+    if broken_subpaths and step_summary_env:
+        step_lines = ["", "### Broken catalog subpaths", ""]
+        for outcome in broken_subpaths:
+            sanitized = re.sub(r"(https?://)[^/@\s]+@", r"\1***@", outcome.error or "")
+            step_lines.append(f"- `{outcome.source.name}` (`{outcome.source.repo}`): {sanitized}")
+        with Path(step_summary_env).open("a", encoding="utf-8") as fh:
+            fh.write("\n".join(step_lines) + "\n")
+
     if any_error:
         for outcome in outcomes:
             if outcome.error:
@@ -2186,13 +2196,16 @@ def cmd_update(
                 )
         print("error: one or more upstream plugin lookups failed", file=sys.stderr)
         return 1
-    broken_subpaths = [o for o in outcomes if o.status == "broken-subpath"]
-    for outcome in broken_subpaths:
-        sanitized = re.sub(r"(https?://)[^/@\s]+@", r"\1***@", outcome.error or "")
-        print(
-            f"warning: {outcome.source.name} ({outcome.source.repo}): {sanitized}",
-            file=sys.stderr,
-        )
+    if broken_subpaths:
+        for outcome in broken_subpaths:
+            sanitized = re.sub(r"(https?://)[^/@\s]+@", r"\1***@", outcome.error or "")
+            print(
+                f"error: {outcome.source.name} ({outcome.source.repo}): {sanitized}",
+                file=sys.stderr,
+            )
+        print("error: one or more pinned catalog subpaths are missing upstream", file=sys.stderr)
+        print(f"ok: checked {len(matched)} plugins, bumped {bumped_count}, auto-merge={str(auto_merge).lower()}")
+        return 2
     print(f"ok: checked {len(matched)} plugins, bumped {bumped_count}, auto-merge={str(auto_merge).lower()}")
     return 0
 

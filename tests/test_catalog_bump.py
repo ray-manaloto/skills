@@ -922,6 +922,7 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             sources_file = tmp_path / "catalog-sources.toml"
             summary_file = tmp_path / "summary.md"
             auto_merge_file = tmp_path / "auto-merge"
+            step_summary_file = tmp_path / "step-summary.md"
             original = (
                 "name: demo\n"
                 "dependencies:\n"
@@ -936,6 +937,7 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
                 encoding="utf-8",
             )
             with (
+                mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(step_summary_file)}),
                 mock.patch.object(cb, "resolve_plugin_ref", return_value=(sub_gone, "main")),
                 mock.patch.object(cb, "_ensure_repo_commits", return_value=self.repo),
             ):
@@ -948,13 +950,46 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
                     title_file=None,
                     skip_apm_crosscheck=True,
                 )
-            # Broken upstream subpath keeps that plugin pinned without stalling healthy bumps.
-            self.assertEqual(rc, 0)
+            # Broken upstream subpath keeps that plugin pinned, lets healthy bumps proceed,
+            # writes GITHUB_STEP_SUMMARY, and returns exit 2 so the hourly run fails loudly.
+            self.assertEqual(rc, 2)
             updated = apm_file.read_text(encoding="utf-8")
             self.assertIn(f"owner/demo/plugin#{sub_base}", updated)
             self.assertIn(f"owner/demo/healthy#{sub_gone}", updated)
             self.assertEqual(auto_merge_file.read_text(encoding="utf-8").strip(), "false")
             self.assertIn("broken upstream subpath", summary_file.read_text(encoding="utf-8"))
+            self.assertIn("### Broken catalog subpaths", step_summary_file.read_text(encoding="utf-8"))
+            self.assertIn("demo", step_summary_file.read_text(encoding="utf-8"))
+
+            # When only a broken subpath exists (0 bumps), update still exits 2 and writes summary.
+            only_apm = tmp_path / "only-apm.yml"
+            only_sources = tmp_path / "only-sources.toml"
+            only_step_summary = tmp_path / "only-step-summary.md"
+            only_apm.write_text(
+                f"name: demo\ndependencies:\n  apm:\n    - owner/demo/plugin#{sub_base}\n",
+                encoding="utf-8",
+            )
+            only_sources.write_text(
+                '[[plugin]]\nname = "demo"\nrepo = "owner/demo"\npath = "plugin"\ntrack = "branch"\nbranch = "main"\n',
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(only_step_summary)}),
+                mock.patch.object(cb, "resolve_plugin_ref", return_value=(sub_gone, "main")),
+                mock.patch.object(cb, "_ensure_repo_commits", return_value=self.repo),
+            ):
+                only_rc = cb.cmd_update(
+                    apm_file=only_apm,
+                    sources_file=only_sources,
+                    dry_run=False,
+                    summary_path=summary_file,
+                    auto_merge_flag=auto_merge_file,
+                    title_file=None,
+                    skip_apm_crosscheck=True,
+                )
+            self.assertEqual(only_rc, 2)
+            self.assertIn(f"owner/demo/plugin#{sub_base}", only_apm.read_text(encoding="utf-8"))
+            self.assertIn("demo", only_step_summary.read_text(encoding="utf-8"))
 
         # Subpath replaced by a regular file
         _git(self.repo, "checkout", "-q", "-B", "sub-file", sub_base)
