@@ -1827,7 +1827,7 @@ def format_summary(
         if outcome.status == "broken-subpath":
             lines.append(
                 f"- **{s.name}** (`{s.repo}`, `{s.track}:{outcome.resolved_ref}`): "
-                f"keeping `{outcome.old_sha[:7]}` — **broken upstream subpath** (other plugins unaffected): "
+                f"keeping `{outcome.old_sha[:7]}` — **broken upstream subpath** (healthy plugins still bump; auto-merge disabled for this PR): "
                 f"{outcome.error}"
             )
         elif outcome.error:

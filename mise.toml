@@ -40,7 +40,7 @@ hint = "Run 'python3 scripts/catalog_bump.py check' and align catalog/apm.yml wi
 
 [doctor.checks.apm-audit]
 description = "Isolated apm install -g and apm audit --ci --no-policy -f json pass all checks"
-timeout = "300s"
+timeout = "480s"
 run = "python3 scripts/apm_audit_gate.py"
 hint = "Run 'python3 scripts/apm_audit_gate.py' to inspect failing apm audit checks."
 
@@ -77,5 +77,5 @@ hint = "Run 'ruff check --exclude scripts/skills.py scripts tests' to inspect li
 [doctor.checks.sync-workflow-uses-local-skills]
 description = "sync.yml discovers local catalog skills via scripts/catalog_bump.py local-skills"
 timeout = "30s"
-run = "grep -q 'scripts/catalog_bump.py local-skills' .github/workflows/sync.yml"
+run = "grep -vE '^[[:space:]]*#' .github/workflows/sync.yml | grep -q 'scripts/catalog_bump\\.py local-skills'"
 hint = "Use 'python3 scripts/catalog_bump.py local-skills' in .github/workflows/sync.yml instead of parsing apm.yml with awk."

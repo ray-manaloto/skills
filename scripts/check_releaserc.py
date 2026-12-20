@@ -25,21 +25,36 @@ def check_releaserc(path: Path = RELEASERC) -> list[str]:
         return [f"failed to parse {path.name}: {exc}"]
     if not isinstance(data, dict):
         return [f"{path.name} root must be a JSON object"]
+    if "extends" in data:
+        errors.append("top-level 'extends' is disallowed (may override releaseRules)")
     plugins = data.get("plugins")
     if not isinstance(plugins, list):
-        return [f"{path.name} must contain a 'plugins' array"]
+        return [*errors, f"{path.name} must contain a 'plugins' array"]
 
-    analyzer_cfg = None
+    analyzer_matches: list[object] = []
     for item in plugins:
-        if isinstance(item, list) and len(item) == 2 and item[0] == "@semantic-release/commit-analyzer":
-            analyzer_cfg = item[1]
-            break
-    if not isinstance(analyzer_cfg, dict):
-        return [f"{path.name} is missing @semantic-release/commit-analyzer configuration"]
+        if item == "@semantic-release/commit-analyzer" or (
+            isinstance(item, list) and len(item) >= 1 and item[0] == "@semantic-release/commit-analyzer"
+        ):
+            analyzer_matches.append(item)
+    if len(analyzer_matches) != 1:
+        return [
+            *errors,
+            f"{path.name} must configure exactly one @semantic-release/commit-analyzer entry (found {len(analyzer_matches)})",
+        ]
+    analyzer_item = analyzer_matches[0]
+    if not isinstance(analyzer_item, list) or len(analyzer_item) != 2 or not isinstance(analyzer_item[1], dict):
+        return [*errors, "@semantic-release/commit-analyzer entry must be a [name, options] tuple"]
+    analyzer_cfg = analyzer_item[1]
+
+    for forbidden in ("preset", "presetConfig"):
+        if forbidden in analyzer_cfg:
+            errors.append(f"commit-analyzer option {forbidden!r} is disallowed (may alter rule matching)")
 
     parser_opts = analyzer_cfg.get("parserOpts")
-    if not isinstance(parser_opts, dict) or not parser_opts.get("breakingHeaderPattern"):
-        errors.append("commit-analyzer parserOpts must define breakingHeaderPattern")
+    breaking_pattern = parser_opts.get("breakingHeaderPattern") if isinstance(parser_opts, dict) else None
+    if not isinstance(breaking_pattern, str) or not breaking_pattern.strip():
+        errors.append("commit-analyzer parserOpts.breakingHeaderPattern must be a non-empty string")
 
     rules = analyzer_cfg.get("releaseRules")
     if not isinstance(rules, list) or not rules:
@@ -53,25 +68,26 @@ def check_releaserc(path: Path = RELEASERC) -> list[str]:
         if not isinstance(rule, dict):
             errors.append(f"releaseRule must be an object: {rule!r}")
             continue
+        keys = set(rule.keys())
         scope = rule.get("scope")
         release = rule.get("release")
         if release is False:
-            if scope == EXPECTED_NEG_GLOB and "type" not in rule:
+            if keys == {"scope", "release"} and scope == EXPECTED_NEG_GLOB:
                 has_neg_glob = True
-            elif scope is None and "scope" in rule and "type" not in rule:
+            elif keys == {"scope", "release"} and scope is None:
                 has_null_scope = True
             else:
-                # `{type: ..., release: false}` outranks positive rules in commit-analyzer.
-                errors.append(f"unexpected release=false rule (may shadow scoped rules): {rule!r}")
+                # Extra predicates or `{type: ..., release: false}` can weaken or shadow scoped rules.
+                errors.append(f"unexpected release=false rule (may shadow or weaken scoped rules): {rule!r}")
             continue
         if scope not in ALLOWED_SCOPES:
             errors.append(f"releaseRule authorizes disallowed scope {scope!r}: {rule!r}")
             continue
-        if rule.get("breaking") is True and release == "major":
+        if keys == {"breaking", "scope", "release"} and rule.get("breaking") is True and release == "major":
             covered.add((scope, "breaking"))
-        elif rule.get("type") == "feat" and release == "minor":
+        elif keys == {"type", "scope", "release"} and rule.get("type") == "feat" and release == "minor":
             covered.add((scope, "feat"))
-        elif rule.get("type") in {"fix", "perf"} and release == "patch":
+        elif keys == {"type", "scope", "release"} and rule.get("type") in {"fix", "perf"} and release == "patch":
             covered.add((scope, rule["type"]))
         else:
             errors.append(f"unexpected releaseRule mapping: {rule!r}")

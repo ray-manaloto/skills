@@ -68,11 +68,16 @@ def _extract_step_script(workflow_text: str) -> str:
     if marker not in workflow_text:
         raise ValueError(f"missing step marker in {WORKFLOW}")
     after = workflow_text.split(marker, 1)[1]
-    script = "\n".join(
-        line[10:]
-        for line in after.split("        run: |\n", 1)[1].splitlines()
-        if line.startswith("          ")
-    )
+    run_body = after.split("        run: |\n", 1)[1]
+    script_lines: list[str] = []
+    for line in run_body.splitlines():
+        if line == "":
+            script_lines.append("")
+        elif line.startswith("          "):
+            script_lines.append(line[10:])
+        else:
+            break
+    script = "\n".join(script_lines)
     for token in ("git ls-remote --heads origin", "verify_bot_owned_tip", "createCommitOnBranch"):
         if token not in script:
             raise ValueError(f"workflow step script missing required token: {token}")

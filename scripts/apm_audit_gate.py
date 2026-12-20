@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -27,9 +28,14 @@ STRIP_ENV_VARS = (
     "CLAUDE_CONFIG_DIR",
     "ANTIGRAVITY_GEMINI_DIR",
     "CODEX_HOME",
+    "APM_HOME",
     "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
     "GH_TOKEN",
     "GITHUB_TOKEN",
+    "GIT_CONFIG_SYSTEM",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
     "GIT_CONFIG",
@@ -47,9 +53,16 @@ STRIP_ENV_VARS = (
 )
 
 
+def _scrub_url_creds(text: str) -> str:
+    return re.sub(r"(https?://)[^/@\s]+@", r"\1***@", text)
+
+
 def _sanitized_env(fake_home: Path) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in STRIP_ENV_VARS}
     env["HOME"] = str(fake_home)
+    env["APM_HOME"] = str(fake_home / ".apm")
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
 
@@ -62,35 +75,42 @@ def _parse_and_check_audit(
     if not text:
         return False, [f"apm audit produced empty stdout (exit {returncode})"], None
     # `apm audit --ci -f json` may emit progress lines before and `[x] ...` summary lines after JSON.
-    brace = text.find("{")
-    if brace < 0:
+    decoder = json.JSONDecoder()
+    payload = None
+    last_err: json.JSONDecodeError | None = None
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        if line.lstrip().startswith("{"):
+            brace = offset + line.index("{")
+            try:
+                candidate, _ = decoder.raw_decode(text, brace)
+            except json.JSONDecodeError as exc:
+                last_err = exc
+            else:
+                if isinstance(candidate, dict):
+                    payload = candidate
+                    break
+        offset += len(line)
+    if payload is None:
+        if last_err is not None:
+            return False, [f"failed to parse apm audit JSON (exit {returncode}): {last_err}"], None
         return (
             False,
-            [f"apm audit stdout contained no JSON object (exit {returncode}): {text[:300]}"],
-            None,
-        )
-    try:
-        payload, _ = json.JSONDecoder().raw_decode(text, brace)
-    except json.JSONDecodeError as exc:
-        return False, [f"failed to parse apm audit JSON (exit {returncode}): {exc}"], None
-    if not isinstance(payload, dict):
-        return (
-            False,
-            [f"apm audit JSON root must be an object, got {type(payload).__name__}"],
+            [f"apm audit stdout contained no JSON object (exit {returncode}): {_scrub_url_creds(text[:300])}"],
             None,
         )
 
     failures: list[str] = []
     checks = payload.get("checks")
-    if not isinstance(checks, list):
-        return False, ["apm audit JSON is missing 'checks' list"], payload
+    if not isinstance(checks, list) or not checks:
+        return False, ["apm audit JSON is missing a non-empty 'checks' list"], payload
     for check in checks:
         if not isinstance(check, dict):
             failures.append(f"malformed check entry: {check!r}")
             continue
         if check.get("passed") is not True:
             name = check.get("name", "<unknown>")
-            msg = check.get("message", "failed")
+            msg = _scrub_url_creds(str(check.get("message", "failed")))
             failures.append(f"{name}: {msg}")
 
     if payload.get("passed") is not True and not failures:
@@ -130,17 +150,56 @@ def _strip_yaml_scalar(raw: str) -> str:
 
 
 def _rewrite_parent_deps_to_local(apm_text: str) -> str:
-    """Rewrite `git: parent` mapping blocks to `path: ../<rel>` for local temp snapshot.
+    """Rewrite `git: parent` mapping blocks under `dependencies.apm` to `path: ../<rel>`.
 
     Handles both key orders (`git:` first or `path:` first), quoted scalars, inline comments,
-    and preserves extra fields (such as `targets:`).
+    leading `./`, and preserves extra fields (such as `targets:`).
     """
     lines = apm_text.splitlines(keepends=True)
     out: list[str] = []
+    in_deps = False
+    deps_indent = -1
+    deps_child_indent: int | None = None
+    in_apm = False
+    apm_indent = -1
     i = 0
     n = len(lines)
     while i < n:
         line = lines[i]
+        stripped_full = line.strip()
+        indent = len(line) - len(line.lstrip(" "))
+        if not stripped_full or stripped_full.startswith("#"):
+            out.append(line)
+            i += 1
+            continue
+        if not in_deps:
+            if indent == 0 and stripped_full == "dependencies:":
+                in_deps = True
+                deps_indent = indent
+            out.append(line)
+            i += 1
+            continue
+        if indent <= deps_indent:
+            in_deps = False
+            in_apm = False
+            out.append(line)
+            i += 1
+            continue
+        if not in_apm:
+            if deps_child_indent is None:
+                deps_child_indent = indent
+            if indent == deps_child_indent and stripped_full == "apm:":
+                in_apm = True
+                apm_indent = indent
+            out.append(line)
+            i += 1
+            continue
+        if indent <= apm_indent:
+            in_apm = False
+            out.append(line)
+            i += 1
+            continue
+
         stripped = line.lstrip(" ")
         if not stripped.startswith("- "):
             out.append(line)
@@ -180,7 +239,10 @@ def _rewrite_parent_deps_to_local(apm_text: str) -> str:
                 path_val = _strip_yaml_scalar(rest)
 
         if git_val == "parent" and path_val is not None and kv_git_idx is not None and kv_path_idx is not None:
-            local_rel = path_val if path_val.startswith(("./", "../")) else f"../{path_val}"
+            if path_val.startswith("../"):
+                local_rel = path_val
+            else:
+                local_rel = f"../{path_val.removeprefix('./')}"
             new_block: list[str] = []
             first_indent = " " * item_indent
             child_indent = " " * (item_indent + 2)
@@ -190,7 +252,7 @@ def _rewrite_parent_deps_to_local(apm_text: str) -> str:
                     continue
                 if idx == kv_path_idx:
                     prefix = f"{first_indent}- " if not emitted_first else child_indent
-                    new_block.append(f"{prefix}path: {local_rel}\n")
+                    new_block.append(f"{prefix}path: {json.dumps(local_rel)}\n")
                     emitted_first = True
                     continue
                 raw_body = bline.lstrip(" ")
@@ -240,20 +302,24 @@ def run_gate(root: Path, catalog_dir: Path, targets: list[str]) -> int:
     root_manifest = root / "apm.yml"
     root_lock = root / "apm.lock.yaml"
     if root_manifest.is_file() and root_lock.is_file():
-        proc = subprocess.run(
-            [apm_bin, "audit", "--ci", "--no-policy", "-f", "json"],
-            cwd=root,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=180,
-        )
+        try:
+            proc = subprocess.run(
+                [apm_bin, "audit", "--ci", "--no-policy", "-f", "json"],
+                cwd=root,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+        except subprocess.TimeoutExpired:
+            print("error: apm audit timed out after 180s", file=sys.stderr)
+            return 1
         ok, failures, data = _parse_and_check_audit(proc.stdout, proc.returncode)
         if not ok:
             for item in failures:
                 print(f"error: apm audit check failed: {item}", file=sys.stderr)
             if proc.stderr.strip():
-                print(proc.stderr.strip()[:2000], file=sys.stderr)
+                print(_scrub_url_creds(proc.stderr.strip()[:2000]), file=sys.stderr)
             return 1
         summary = (data or {}).get("summary", {})
         print(f"ok: apm audit --ci passed ({summary.get('passed', '?')}/{summary.get('total', '?')} checks)")
@@ -276,41 +342,49 @@ def run_gate(root: Path, catalog_dir: Path, targets: list[str]) -> int:
             f"targets: [{targets_yaml}]\n"
             "dependencies:\n"
             "  apm:\n"
-            f"    - path: {snap_catalog}\n",
+            f"    - path: {json.dumps(str(snap_catalog))}\n",
             encoding="utf-8",
         )
         env = _sanitized_env(fake_home)
-        install_proc = subprocess.run(
-            [apm_bin, "install", "-g"],
-            cwd=apm_home,
-            env=env,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
+        try:
+            install_proc = subprocess.run(
+                [apm_bin, "install", "-g"],
+                cwd=apm_home,
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+        except subprocess.TimeoutExpired:
+            print("error: isolated apm install -g timed out after 300s", file=sys.stderr)
+            return 1
         if install_proc.returncode != 0:
             print(f"error: isolated apm install -g failed (exit {install_proc.returncode})", file=sys.stderr)
             detail = (install_proc.stderr or install_proc.stdout).strip()
             if detail:
-                print(detail[:3000], file=sys.stderr)
+                print(_scrub_url_creds(detail[:3000]), file=sys.stderr)
             return 1
 
-        audit_proc = subprocess.run(
-            [apm_bin, "audit", "--ci", "--no-policy", "-f", "json"],
-            cwd=apm_home,
-            env=env,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=180,
-        )
+        try:
+            audit_proc = subprocess.run(
+                [apm_bin, "audit", "--ci", "--no-policy", "-f", "json"],
+                cwd=apm_home,
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+        except subprocess.TimeoutExpired:
+            print("error: apm audit timed out after 180s", file=sys.stderr)
+            return 1
         ok, failures, data = _parse_and_check_audit(audit_proc.stdout, audit_proc.returncode)
         if not ok:
             for item in failures:
                 print(f"error: apm audit check failed: {item}", file=sys.stderr)
             if audit_proc.stderr.strip():
-                print(audit_proc.stderr.strip()[:2000], file=sys.stderr)
+                print(_scrub_url_creds(audit_proc.stderr.strip()[:2000]), file=sys.stderr)
             return 1
         summary = (data or {}).get("summary", {})
         print(f"ok: apm audit --ci passed ({summary.get('passed', '?')}/{summary.get('total', '?')} checks)")

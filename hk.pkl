@@ -39,16 +39,20 @@ local const gateSteps: Mapping<String, Step | Group> = new {
     exclude = List("scripts/skills.py")
   }
   ["catalog-bump-check"] = new Step {
-    glob = List("catalog/apm.yml", "catalog-sources.toml", "scripts/catalog_bump.py")
+    glob = List("catalog/apm.yml", "catalog-sources.toml", "scripts/catalog_bump.py", "skills/**", "plugins/**")
     check = "python3 scripts/catalog_bump.py check"
   }
   ["apm-audit"] = new Step {
-    glob = List("apm.yml", "apm.lock.yaml", "catalog/**", "skills/**", "plugins/**")
+    glob = List("apm.yml", "apm.lock.yaml", "catalog/**", "skills/**", "plugins/**", "scripts/apm_audit_gate.py")
     check = "python3 scripts/apm_audit_gate.py"
   }
   ["catalog-bump-workflow"] = new Step {
     glob = List(".github/workflows/catalog-bump.yml", "scripts/check_catalog_bump_workflow.py")
     check = "python3 scripts/check_catalog_bump_workflow.py"
+  }
+  ["sync-workflow-uses-local-skills"] = new Step {
+    glob = List(".github/workflows/sync.yml")
+    check = #"grep -vE '^[[:space:]]*#' .github/workflows/sync.yml | grep -q 'scripts/catalog_bump\.py local-skills'"#
   }
   ["releaserc-scopes"] = new Step {
     glob = List(".releaserc.json", "scripts/check_releaserc.py")
