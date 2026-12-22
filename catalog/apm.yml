@@ -23,7 +23,7 @@ dependencies:
       ref: c4f7d19c38c5459c7e37c4ac66399a403963338a
       targets: [claude]
     - anthropics/claude-plugins-official/plugins/plugin-dev#c9308d8f85c0dd11919e9c9620743e5246980241
-    - cursor/plugins/harness/pstack/claude-code/skills#0e62c9820c8b4a4b755e5fd3d7942635298fdd4d
+    - cursor/plugins/harness/pstack/claude-code/skills#559923e0c8236ab1ca43d0ccf56a634248053548
     - git: https://github.com/microsoft/TokenEconomizer
       path: plugin
       ref: 7cdeb264383e9600445b1d86a6d5a4304a540ead
