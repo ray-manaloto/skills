@@ -10,20 +10,20 @@ dependencies:
       ref: db52e28f4d9ded852ab3942cea316258ae4ef346
       targets: [claude]
     - google-gemini/demolab#5fea8df7114d443f147665f2c9917889361c1444
-    - google/elephant-goldfish-model#480828a2fdf13142fa124f682e651cdbd79b4590
+    - google/elephant-goldfish-model#b60338cdfbccfd2783ada25473513f3b2a20ac5f
     - google-gemini/gemini-skills#f4f25e3c8b55af599231b0a00f97dfd56d031cb2
     - jordan-gibbs/hyperresearch#ea74a73af425b7ab855864be9fdb6355de90d2bd
     - mvanhorn/last30days-skill#d95277f2d684b4004383158cd71772e82dfd5cdb
     - mattpocock/skills#6634aff3416b6cd9cc6ac825ab68349096ff35eb
-    - openai/plugins/plugins/openai-developers/skills/agents-sdk#84267b5457bcc380c35113b68caf6599099c31b5
-    - openai/plugins/plugins/openai-developers/skills/build-chatgpt-app#84267b5457bcc380c35113b68caf6599099c31b5
-    - openai/plugins/plugins/openai-developers/skills/chatgpt-app-submission#84267b5457bcc380c35113b68caf6599099c31b5
-    - openai/plugins/plugins/openai-developers/skills/openai-api-troubleshooting#84267b5457bcc380c35113b68caf6599099c31b5
+    - openai/plugins/plugins/openai-developers/skills/agents-sdk#7c2121373f1000ac735b246de91e5301d6f8a565
+    - openai/plugins/plugins/openai-developers/skills/build-chatgpt-app#7c2121373f1000ac735b246de91e5301d6f8a565
+    - openai/plugins/plugins/openai-developers/skills/chatgpt-app-submission#7c2121373f1000ac735b246de91e5301d6f8a565
+    - openai/plugins/plugins/openai-developers/skills/openai-api-troubleshooting#7c2121373f1000ac735b246de91e5301d6f8a565
     - git: https://github.com/OthmanAdi/planning-with-files
       ref: c4f7d19c38c5459c7e37c4ac66399a403963338a
       targets: [claude]
     - anthropics/claude-plugins-official/plugins/plugin-dev#c9308d8f85c0dd11919e9c9620743e5246980241
-    - cursor/plugins/harness/pstack/claude-code/skills#559923e0c8236ab1ca43d0ccf56a634248053548
+    - cursor/plugins/harness/pstack/claude-code/skills#48669ee2546d78385e7ef9373fa389050f03b910
     - git: https://github.com/microsoft/TokenEconomizer
       path: plugin
       ref: 7cdeb264383e9600445b1d86a6d5a4304a540ead
