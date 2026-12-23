@@ -3,7 +3,7 @@ version: 1.0.0
 description: Pinned plugin, skill, and uniform MCP catalog for dotfiles-v2
 dependencies:
   apm:
-    - jsnnmsc/10000x-engineer#949f99d1f620a21c160ddfa7c4ae5664ab3a3092
+    - jsnnmsc/10000x-engineer#14f16b3d395ff98a9d177c586d5e1d3745a96dd0
     - anthropics/claude-plugins-official/plugins/clangd-lsp#c9308d8f85c0dd11919e9c9620743e5246980241
     - git: https://github.com/openai/codex-plugin-cc
       path: plugins/codex
@@ -14,7 +14,7 @@ dependencies:
     - google-gemini/gemini-skills#f4f25e3c8b55af599231b0a00f97dfd56d031cb2
     - jordan-gibbs/hyperresearch#ea74a73af425b7ab855864be9fdb6355de90d2bd
     - mvanhorn/last30days-skill#d95277f2d684b4004383158cd71772e82dfd5cdb
-    - mattpocock/skills#6634aff3416b6cd9cc6ac825ab68349096ff35eb
+    - mattpocock/skills#688f28b1fffc493a91d0d92f4a41ec1a8a853194
     - openai/plugins/plugins/openai-developers/skills/agents-sdk#7c2121373f1000ac735b246de91e5301d6f8a565
     - openai/plugins/plugins/openai-developers/skills/build-chatgpt-app#7c2121373f1000ac735b246de91e5301d6f8a565
     - openai/plugins/plugins/openai-developers/skills/chatgpt-app-submission#7c2121373f1000ac735b246de91e5301d6f8a565
