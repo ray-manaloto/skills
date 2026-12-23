@@ -15,15 +15,15 @@ dependencies:
     - jordan-gibbs/hyperresearch#ea74a73af425b7ab855864be9fdb6355de90d2bd
     - mvanhorn/last30days-skill#d95277f2d684b4004383158cd71772e82dfd5cdb
     - mattpocock/skills#688f28b1fffc493a91d0d92f4a41ec1a8a853194
-    - openai/plugins/plugins/openai-developers/skills/agents-sdk#7c2121373f1000ac735b246de91e5301d6f8a565
-    - openai/plugins/plugins/openai-developers/skills/build-chatgpt-app#7c2121373f1000ac735b246de91e5301d6f8a565
-    - openai/plugins/plugins/openai-developers/skills/chatgpt-app-submission#7c2121373f1000ac735b246de91e5301d6f8a565
-    - openai/plugins/plugins/openai-developers/skills/openai-api-troubleshooting#7c2121373f1000ac735b246de91e5301d6f8a565
+    - openai/plugins/plugins/openai-developers/skills/agents-sdk#e9ae26d8afef9899c8e7cf6b3d50b1755d337cf3
+    - openai/plugins/plugins/openai-developers/skills/build-chatgpt-app#e9ae26d8afef9899c8e7cf6b3d50b1755d337cf3
+    - openai/plugins/plugins/openai-developers/skills/chatgpt-app-submission#e9ae26d8afef9899c8e7cf6b3d50b1755d337cf3
+    - openai/plugins/plugins/openai-developers/skills/openai-api-troubleshooting#e9ae26d8afef9899c8e7cf6b3d50b1755d337cf3
     - git: https://github.com/OthmanAdi/planning-with-files
       ref: c4f7d19c38c5459c7e37c4ac66399a403963338a
       targets: [claude]
     - anthropics/claude-plugins-official/plugins/plugin-dev#c9308d8f85c0dd11919e9c9620743e5246980241
-    - cursor/plugins/harness/pstack/claude-code/skills#48669ee2546d78385e7ef9373fa389050f03b910
+    - cursor/plugins/harness/pstack/claude-code/skills#200f83121db39557df1aaed3bd11738d6b4f2eff
     - git: https://github.com/microsoft/TokenEconomizer
       path: plugin
       ref: 7cdeb264383e9600445b1d86a6d5a4304a540ead
