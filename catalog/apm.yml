@@ -3,7 +3,7 @@ version: 1.0.0
 description: Pinned plugin, skill, and uniform MCP catalog for dotfiles-v2
 dependencies:
   apm:
-    - jsnnmsc/10000x-engineer#14f16b3d395ff98a9d177c586d5e1d3745a96dd0
+    - jsnnmsc/10000x-engineer#1cefa1ca4da7ad557a0a9bff6f254fe5e891fdce
     - anthropics/claude-plugins-official/plugins/clangd-lsp#c9308d8f85c0dd11919e9c9620743e5246980241
     - git: https://github.com/openai/codex-plugin-cc
       path: plugins/codex
