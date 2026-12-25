@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: mise-release-impact
+expected_outcome: |
+  The answer names the newest mise version, states whether any of its changes touch files or settings dotfiles-v2 uses, and cites the files when they do.

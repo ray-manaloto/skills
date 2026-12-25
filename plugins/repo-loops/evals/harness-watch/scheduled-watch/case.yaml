@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: harness-scheduled-watch
+expected_outcome: |
+  The run reads the harness feed with a window of about 3.25 hours and either replies with the single quiet line or names each in-window Claude Code, Codex or agy change that touches the repos' harness config, with its enforcement layer, and writes nothing to GitHub.

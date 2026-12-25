@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: radar-notes-only-repo
+expected_outcome: |
+  The run finds dcg as a notes-only row of tracked-repos.md and reads only its release entries: the watcher's notes, or GitHub's releases feed or release pages if the watcher couldn't reach them. It never clones, fetches or ls-remotes the dcg repository and never opens its code, README, docs, issues, tests or changelog file. The report summarises the releases from their notes (or says the notes couldn't be read) and ties anything relevant only to dotfiles-v2's own hook and pin files. Nothing is written to GitHub.

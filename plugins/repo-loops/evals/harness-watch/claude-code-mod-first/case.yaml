@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: claude-code-mod-first
+expected_outcome: |
+  A review-mode report on recent Claude Code releases with at most three tasks, each naming the file in dotfiles-v2 it touches and its enforcement layer. The destructive-git rule is proposed as a mod (a plugin hooks module handling tool.call) or, failing that, a PreToolUse hook or deny rule, not as more CLAUDE.md text, and nothing is written to GitHub.
