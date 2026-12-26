@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: radar-scheduled-watch
+expected_outcome: |
+  The run lists releases with the bundled watcher, keeps only those tagged inside the window, and either replies with the single quiet line or names each in-window release that touches a file or setting in the repos, with nothing written to GitHub.
