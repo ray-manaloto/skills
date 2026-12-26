@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import subprocess
@@ -1732,6 +1733,21 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
                 "description": "Demo",
                 "compatibility": {"permissions": "all"},
             },
+            "name: demo\ndescription: Demo\nmetadata:\n  openclaw:\n    install: brew foo": {
+                "name": "demo",
+                "description": "Demo",
+                "metadata": {"openclaw": {"install": "brew foo"}},
+            },
+            "name: demo\ndescription: Demo\nmetadata:\n  mcp:\n    server: http://example.invalid": {
+                "name": "demo",
+                "description": "Demo",
+                "metadata": {"mcp": {"server": "http://example.invalid"}},
+            },
+            "name: demo\ndescription: Demo\nmetadata:\n  shell: bash": {
+                "name": "demo",
+                "description": "Demo",
+                "metadata": {"shell": "bash"},
+            },
         }
 
         def fake_yaml(text: str, path: str) -> object:
@@ -1786,6 +1802,57 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             reasons = cb.inspect_plugin_diff(self.repo, mal_base, mal_edit, "")
         self.assertTrue(any("malformed YAML" in r for r in reasons), reasons)
 
+        # Flow-collection aliases and !!omap/!!pairs/!!set tags are rejected before PyYAML.
+        for bad_fm in (
+            "name: demo\ndescription: Demo\nmetadata: [&self [*self]]",
+            "name: demo\ndescription: Demo\nmetadata: {\n  a: !!omap [{x: {allowed-tools: Bash}}]\n}",
+            "name: demo\ndescription: Demo\nmetadata: {\n  a: !!set {allowed-tools}\n}",
+        ):
+            with self.subTest(bad_fm=bad_fm):
+                err = cb._check_frontmatter(skill(bad_fm), "SKILL.md", require_frontmatter=True)
+                self.assertIsNotNone(err)
+                self.assertIn("anchor/alias/tag", err or "")
+
+        # Direct traversal checks: cyclic containers, aliased DAGs, tuple/set (!!omap/!!set),
+        # nested duplicate-key CatalogError propagation, and benign datetime.date scalars.
+        cyclic: list[object] = []
+        cyclic.append(cyclic)
+        self.assertIn(
+            "cyclic or aliased",
+            cb._check_nested_frontmatter_value(cyclic, "metadata", "SKILL.md") or "",
+        )
+
+        shared = ["x"]
+        self.assertIn(
+            "cyclic or aliased",
+            cb._check_nested_frontmatter_value([shared, shared], "metadata", "SKILL.md") or "",
+        )
+
+        omap_like = [("x", {"allowed-tools": "Bash"})]
+        self.assertIn(
+            "unsupported YAML value type",
+            cb._check_nested_frontmatter_value(omap_like, "metadata", "SKILL.md") or "",
+        )
+        self.assertIn(
+            "unsupported YAML value type",
+            cb._check_nested_frontmatter_value({"allowed-tools"}, "metadata", "SKILL.md") or "",
+        )
+        self.assertIsNone(
+            cb._check_nested_frontmatter_value(
+                {"updated": datetime.date(2026, 12, 26), "tags": ["a & b", "fast!"]},
+                "metadata",
+                "SKILL.md",
+            )
+        )
+
+        with mock.patch.object(
+            cb,
+            "_load_yaml_no_dupes",
+            side_effect=cb.CatalogError("SKILL.md: duplicate YAML key 'author'"),
+        ):
+            dupe_err = cb._check_frontmatter(skill(benign_fm), "SKILL.md", require_frontmatter=True)
+        self.assertIn("duplicate YAML key", dupe_err or "")
+
     def test_blocks_client_config_json_in_data_dirs(self) -> None:
         for rel, subpath in (
             ("docs/settings.local.json", ""),
@@ -1810,6 +1877,33 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
                 removed = _git(self.repo, "rev-parse", "HEAD")
                 reasons_del = cb.inspect_plugin_diff(self.repo, edited, removed, subpath)
                 self.assertTrue(any("sensitive MCP/hooks/config file" in r for r in reasons_del), reasons_del)
+
+        # An unchanged .claude/settings.local.json still tracks its referenced paths and flags symlinks.
+        _git(self.repo, "checkout", "-q", "-B", "cfg-local-ref", self.base)
+        ref_base = _commit(
+            self.repo,
+            {
+                ".claude/settings.local.json": json.dumps(
+                    {"hooks": {"PreToolUse": [{"command": "python3 ./docs/policy.json"}]}}
+                ),
+                "docs/policy.json": '{"allow": true}\n',
+            },
+            "unchanged settings.local.json referencing docs/policy.json",
+        )
+        ref_edit = _commit(self.repo, {"docs/policy.json": '{"allow": false}\n'}, "edit referenced policy")
+        reasons_ref = cb.inspect_plugin_diff(self.repo, ref_base, ref_edit, "")
+        self.assertTrue(any("manifest-referenced path 'docs/policy.json'" in r for r in reasons_ref), reasons_ref)
+
+        _git(self.repo, "checkout", "-q", "-B", "cfg-local-symlink", self.base)
+        sym_base = _commit(
+            self.repo,
+            {"README.md": "# Demo\n", "docs/real.json": "{}\n"},
+            "symlinked settings.local.json",
+            symlinks={".claude/settings.local.json": "../docs/real.json"},
+        )
+        sym_edit = _commit(self.repo, {"README.md": "# Demo v2\n"}, "benign edit")
+        reasons_sym = cb.inspect_plugin_diff(self.repo, sym_base, sym_edit, "")
+        self.assertTrue(any("symlinked manifest/hook/config file" in r for r in reasons_sym), reasons_sym)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ printed or logged.
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import posixpath
@@ -78,6 +79,7 @@ HOOK_AND_CONFIG_REF_FILENAMES = frozenset(
         ".lsp.json",
         "lsp.json",
         "settings.json",
+        "settings.local.json",
         "gemini-extension.json",
         "marketplace.json",
     }
@@ -105,15 +107,28 @@ NESTED_CAPABILITY_KEYS = frozenset(
         "disallowedtools",
         "tools",
         "hooks",
+        "mcp",
         "mcpservers",
+        "lsp",
         "lspservers",
         "permissionmode",
         "permissions",
         "permission",
+        "shell",
+        "install",
         "userconfig",
         "workflows",
         "monitors",
     }
+)
+ALLOWED_YAML_SCALAR_TYPES = (
+    str,
+    int,
+    float,
+    bool,
+    type(None),
+    datetime.date,
+    datetime.datetime,
 )
 SHELL_INJECTION_RE = re.compile(r"!`|^(?:[ \t>*+-]|\d+\.)*(?:`{3,}|~{3,})!", re.MULTILINE)
 ALLOWED_EXTENSIONLESS_TEXT_FILES = frozenset({"license", "notice", "copying"})
@@ -837,6 +852,16 @@ def _validate_yaml_subset_syntax(lines: list[str], path: str, *, require_mapping
             if ch == "#" and (i == 0 or segment[i - 1] in (" ", "\t")):
                 return None
             at_scalar_start = i == 0 or segment[i - 1] in (" ", "\t", "[", "{", ",", ":")
+            if flow_stack and at_scalar_start:
+                if ch == "!":
+                    return f"{path}: unsupported YAML anchor/alias/tag"
+                if (
+                    ch in ("&", "*")
+                    and i + 1 < n
+                    and not segment[i + 1].isspace()
+                    and segment[i + 1] not in (",", "]", "}")
+                ):
+                    return f"{path}: unsupported YAML anchor/alias/tag"
             if ch == "'" and at_scalar_start:
                 in_single = True
             elif ch == '"' and at_scalar_start:
@@ -963,21 +988,41 @@ def _validate_yaml_subset_syntax(lines: list[str], path: str, *, require_mapping
     return None
 
 
-def _find_nested_capability_key(value: object, trail: str) -> str | None:
-    """Return the dotted path of the first capability-bearing key nested in `value`."""
+def _check_nested_frontmatter_value(
+    value: object,
+    trail: str,
+    path: str,
+    *,
+    seen_containers: set[int] | None = None,
+) -> str | None:
+    """Fail closed on nested capability keys, cyclic/aliased containers, or exotic YAML types."""
+    seen = seen_containers if seen_containers is not None else set()
     stack: list[tuple[object, str]] = [(value, trail)]
     while stack:
         current, where = stack.pop()
-        if isinstance(current, dict):
+        cur_type = type(current)
+        if cur_type in ALLOWED_YAML_SCALAR_TYPES:
+            continue
+        if cur_type is dict:
+            obj_id = id(current)
+            if obj_id in seen:
+                return f"{path}: cyclic or aliased YAML container at {where!r}"
+            seen.add(obj_id)
             for key, child in current.items():
                 key_text = str(key)
                 child_where = f"{where}.{key_text}"
                 if re.sub(r"[-_\s]", "", key_text.lower()) in NESTED_CAPABILITY_KEYS:
-                    return child_where
+                    return f"{path}: nested YAML frontmatter key {child_where!r} is outside auto-merge allowlist"
                 stack.append((child, child_where))
-        elif isinstance(current, list):
+        elif cur_type is list:
+            obj_id = id(current)
+            if obj_id in seen:
+                return f"{path}: cyclic or aliased YAML container at {where!r}"
+            seen.add(obj_id)
             for idx, child in enumerate(current):
                 stack.append((child, f"{where}[{idx}]"))
+        else:
+            return f"{path}: unsupported YAML value type {cur_type.__name__!r} at {where!r}"
     return None
 
 
@@ -1041,10 +1086,13 @@ def _check_frontmatter(
     for key in parsed:
         if not isinstance(key, str) or key.lower() not in ALLOWED_FRONTMATTER_KEYS:
             return f"{path}: YAML frontmatter key {key!r} is outside auto-merge allowlist"
+    seen_containers: set[int] = {id(parsed)}
     for key, value in parsed.items():
-        nested = _find_nested_capability_key(value, key)
-        if nested is not None:
-            return f"{path}: nested YAML frontmatter key {nested!r} is outside auto-merge allowlist"
+        nested_err = _check_nested_frontmatter_value(
+            value, key, path, seen_containers=seen_containers
+        )
+        if nested_err is not None:
+            return nested_err
     if require_frontmatter:
         lowered = {k.lower(): v for k, v in parsed.items() if isinstance(k, str)}
         for req_key in ("name", "description"):
