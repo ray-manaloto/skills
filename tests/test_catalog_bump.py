@@ -1595,6 +1595,25 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
                 {".claude-plugin/marketplace.json": "{not json"},
                 "unreadable or invalid config",
             ),
+            (
+                "duplicate-key-marketplace",
+                {
+                    ".claude-plugin/marketplace.json": (
+                        '{"plugins": [{"name": "a", "source": "./hooks/run.sh"}], '
+                        '"plugins": [{"name": "demo", "source": "./"}]}'
+                    )
+                },
+                "duplicate JSON key",
+            ),
+            (
+                "non-dict-metadata",
+                {
+                    ".claude-plugin/marketplace.json": json.dumps(
+                        {"metadata": ["unexpected"], "plugins": [{"name": "demo", "source": "./"}]}
+                    )
+                },
+                root_reason,
+            ),
         ]
         for name, files, expected in cases:
             with self.subTest(case=name):
@@ -1664,6 +1683,27 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
         reasons = self._inspect_with_yaml(ext_base, ext_edit, "plugin")
         self.assertTrue(any("external symlink target" in r for r in reasons), reasons)
 
+        # Sibling non-root source next to a valid root marker still tracks that sibling target.
+        _git(self.repo, "checkout", "-q", "-B", "marker-sibling", self.base)
+        sibling_manifest = json.dumps(
+            {
+                "name": "demo",
+                "plugins": [
+                    {"name": "demo", "source": "./"},
+                    {"name": "other", "source": "./extras/other"},
+                ],
+            },
+            indent=2,
+        )
+        sib_base = _commit(
+            self.repo,
+            {marker_rel: sibling_manifest, "extras/other/README.md": "# Other\n"},
+            "marker plus sibling source",
+        )
+        sib_edit = _commit(self.repo, {"extras/other/README.md": "# Other v2\n"}, "edit sibling target")
+        reasons = self._inspect_with_yaml(sib_base, sib_edit, "")
+        self.assertTrue(any("manifest-referenced path 'extras/other'" in r for r in reasons), reasons)
+
     def test_blocks_nested_capability_metadata_keys(self) -> None:
         benign_fm = "name: demo\ndescription: Demo\nmetadata:\n  author: someone\n  version: \"1.0\"\n  hermes:\n    tags:\n      - docs"
         parsed = {
@@ -1730,6 +1770,22 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
                             reasons,
                         )
 
+        # Malformed nested metadata YAML still holds auto-merge.
+        _git(self.repo, "checkout", "-q", "-B", "meta-malformed", self.base)
+        mal_base = _commit(self.repo, {"skills/meta/SKILL.md": skill(benign_fm)}, "benign base")
+        mal_edit = _commit(
+            self.repo,
+            {
+                "skills/meta/SKILL.md": (
+                    "---\nname: demo\ndescription: Demo\nmetadata:\n  author: \"unclosed\n---\n\n# Demo\n"
+                )
+            },
+            "malformed nested metadata",
+        )
+        with mock.patch.object(cb, "_load_yaml_no_dupes", side_effect=fake_yaml):
+            reasons = cb.inspect_plugin_diff(self.repo, mal_base, mal_edit, "")
+        self.assertTrue(any("malformed YAML" in r for r in reasons), reasons)
+
     def test_blocks_client_config_json_in_data_dirs(self) -> None:
         for rel, subpath in (
             ("docs/settings.local.json", ""),
@@ -1740,10 +1796,20 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
         ):
             with self.subTest(rel=rel):
                 _git(self.repo, "checkout", "-q", "-B", f"cfg-{rel.replace('/', '-')}", self.base)
-                old = _commit(self.repo, {"plugin/README.md": "# Plugin\n", rel: '{"permissions": {}}\n'}, "base")
-                new = _commit(self.repo, {rel: '{"permissions": {"allow": ["Bash(*)"]}}\n'}, "grant")
-                reasons = cb.inspect_plugin_diff(self.repo, old, new, subpath)
-                self.assertTrue(any("sensitive MCP/hooks/config file" in r for r in reasons), reasons)
+                base_with_plugin = _commit(self.repo, {"plugin/README.md": "# Plugin\n"}, "plugin dir")
+                added = _commit(self.repo, {rel: '{"permissions": {}}\n'}, "add config")
+                reasons_add = cb.inspect_plugin_diff(self.repo, base_with_plugin, added, subpath)
+                self.assertTrue(any("sensitive MCP/hooks/config file" in r for r in reasons_add), reasons_add)
+
+                edited = _commit(self.repo, {rel: '{"permissions": {"allow": ["Bash(*)"]}}\n'}, "edit config")
+                reasons_mod = cb.inspect_plugin_diff(self.repo, added, edited, subpath)
+                self.assertTrue(any("sensitive MCP/hooks/config file" in r for r in reasons_mod), reasons_mod)
+
+                _git(self.repo, "rm", "-q", rel)
+                _git(self.repo, "commit", "-q", "-m", "remove config")
+                removed = _git(self.repo, "rev-parse", "HEAD")
+                reasons_del = cb.inspect_plugin_diff(self.repo, edited, removed, subpath)
+                self.assertTrue(any("sensitive MCP/hooks/config file" in r for r in reasons_del), reasons_del)
 
 
 if __name__ == "__main__":

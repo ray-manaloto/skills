@@ -109,7 +109,10 @@ NESTED_CAPABILITY_KEYS = frozenset(
         "lspservers",
         "permissionmode",
         "permissions",
+        "permission",
         "userconfig",
+        "workflows",
+        "monitors",
     }
 )
 SHELL_INJECTION_RE = re.compile(r"!`|^(?:[ \t>*+-]|\d+\.)*(?:`{3,}|~{3,})!", re.MULTILINE)
@@ -1348,7 +1351,7 @@ def _strip_package_root_markers(config_obj: object, rel_path: str) -> object:
     if rel_path not in MARKETPLACE_MANIFEST_PATHS or not isinstance(config_obj, dict):
         return config_obj
     metadata = config_obj.get("metadata")
-    if isinstance(metadata, dict) and "pluginRoot" in metadata:
+    if metadata is not None and (not isinstance(metadata, dict) or "pluginRoot" in metadata):
         return config_obj
     plugins = config_obj.get("plugins")
     if not isinstance(plugins, list):
@@ -1447,7 +1450,11 @@ def _collect_manifest_referenced_paths(
                     if jpath not in visited_config_jsons:
                         pending_config_jsons.append(jpath)
         else:
-            rel_path = path[len(subpath) + 1 :] if subpath else path
+            if subpath:
+                sub_prefix = f"{subpath.rstrip('/')}/"
+                rel_path = path[len(sub_prefix) :] if path.startswith(sub_prefix) else ""
+            else:
+                rel_path = path
             scanned_obj = _strip_package_root_markers(config_obj, rel_path)
             found_jsons = _record_candidates(_iter_strings(scanned_obj), base_dirs)
             for jpath in found_jsons:
