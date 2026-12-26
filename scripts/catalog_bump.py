@@ -56,6 +56,11 @@ SENSITIVE_FILENAMES = frozenset(
         "lsp.json",
         "settings.json",
         "gemini-extension.json",
+        # Agent client configs that can grant permissions, hooks or MCP servers
+        # even when they sit in a docs/ or examples/ data directory.
+        "settings.local.json",
+        "opencode.json",
+        "claude_desktop_config.json",
     }
 )
 SENSITIVE_MANIFEST_KEYS = frozenset(
@@ -77,9 +82,35 @@ HOOK_AND_CONFIG_REF_FILENAMES = frozenset(
         "marketplace.json",
     }
 )
+# Marketplace manifests, relative to the plugin root, whose `plugins[].source`
+# may name the plugin root itself as a declarative package marker.
+MARKETPLACE_MANIFEST_PATHS = frozenset(
+    {
+        ".claude-plugin/marketplace.json",
+        ".cursor-plugin/marketplace.json",
+        ".agents/plugins/marketplace.json",
+    }
+)
+PACKAGE_ROOT_MARKERS = frozenset({"./", "."})
 FRONTMATTER_SCAN_DIRS = frozenset({"agents", "commands", "skills"})
 ALLOWED_FRONTMATTER_KEYS = frozenset(
     {"name", "description", "license", "metadata", "compatibility"}
+)
+# Capability-bearing keys refused anywhere inside an allowed frontmatter value
+# (for example `metadata.allowed-tools`). Compared lowercased without `-`, `_`
+# or whitespace.
+NESTED_CAPABILITY_KEYS = frozenset(
+    {
+        "allowedtools",
+        "disallowedtools",
+        "tools",
+        "hooks",
+        "mcpservers",
+        "lspservers",
+        "permissionmode",
+        "permissions",
+        "userconfig",
+    }
 )
 SHELL_INJECTION_RE = re.compile(r"!`|^(?:[ \t>*+-]|\d+\.)*(?:`{3,}|~{3,})!", re.MULTILINE)
 ALLOWED_EXTENSIONLESS_TEXT_FILES = frozenset({"license", "notice", "copying"})
@@ -929,6 +960,24 @@ def _validate_yaml_subset_syntax(lines: list[str], path: str, *, require_mapping
     return None
 
 
+def _find_nested_capability_key(value: object, trail: str) -> str | None:
+    """Return the dotted path of the first capability-bearing key nested in `value`."""
+    stack: list[tuple[object, str]] = [(value, trail)]
+    while stack:
+        current, where = stack.pop()
+        if isinstance(current, dict):
+            for key, child in current.items():
+                key_text = str(key)
+                child_where = f"{where}.{key_text}"
+                if re.sub(r"[-_\s]", "", key_text.lower()) in NESTED_CAPABILITY_KEYS:
+                    return child_where
+                stack.append((child, child_where))
+        elif isinstance(current, list):
+            for idx, child in enumerate(current):
+                stack.append((child, f"{where}[{idx}]"))
+    return None
+
+
 def _check_frontmatter(
     text: str,
     path: str,
@@ -989,6 +1038,10 @@ def _check_frontmatter(
     for key in parsed:
         if not isinstance(key, str) or key.lower() not in ALLOWED_FRONTMATTER_KEYS:
             return f"{path}: YAML frontmatter key {key!r} is outside auto-merge allowlist"
+    for key, value in parsed.items():
+        nested = _find_nested_capability_key(value, key)
+        if nested is not None:
+            return f"{path}: nested YAML frontmatter key {nested!r} is outside auto-merge allowlist"
     if require_frontmatter:
         lowered = {k.lower(): v for k, v in parsed.items() if isinstance(k, str)}
         for req_key in ("name", "description"):
@@ -1277,6 +1330,45 @@ def _extract_candidate_paths(value: str, base_dirs: list[str]) -> tuple[set[str]
     return candidates, reasons
 
 
+def _is_package_root_marker(value: object) -> bool:
+    return isinstance(value, str) and value in PACKAGE_ROOT_MARKERS
+
+
+def _strip_package_root_markers(config_obj: object, rel_path: str) -> object:
+    """Drop declarative package-root `source` markers from a recognized marketplace.
+
+    Only `plugins[].source == "./"` (or `"."`) and the Codex form
+    `plugins[].source == {"source": "local", "path": "./"}` count, and only in a
+    marketplace manifest at a recognized location relative to the plugin root
+    without `metadata.pluginRoot`. Such a marker names the plugin root, which the
+    diff always covers (the whole diff for a whole repository, the subpath
+    otherwise). Every other string, including any other root reference, stays
+    for the path scanner.
+    """
+    if rel_path not in MARKETPLACE_MANIFEST_PATHS or not isinstance(config_obj, dict):
+        return config_obj
+    metadata = config_obj.get("metadata")
+    if isinstance(metadata, dict) and "pluginRoot" in metadata:
+        return config_obj
+    plugins = config_obj.get("plugins")
+    if not isinstance(plugins, list):
+        return config_obj
+    stripped: list[object] = []
+    for entry in plugins:
+        if isinstance(entry, dict):
+            source = entry.get("source")
+            is_marker = _is_package_root_marker(source) or (
+                isinstance(source, dict)
+                and set(source) == {"source", "path"}
+                and source.get("source") == "local"
+                and _is_package_root_marker(source.get("path"))
+            )
+            if is_marker:
+                entry = {k: v for k, v in entry.items() if k != "source"}
+        stripped.append(entry)
+    return {**config_obj, "plugins": stripped}
+
+
 def _collect_manifest_referenced_paths(
     repo_dir: Path,
     commit: str,
@@ -1355,7 +1447,9 @@ def _collect_manifest_referenced_paths(
                     if jpath not in visited_config_jsons:
                         pending_config_jsons.append(jpath)
         else:
-            found_jsons = _record_candidates(_iter_strings(config_obj), base_dirs)
+            rel_path = path[len(subpath) + 1 :] if subpath else path
+            scanned_obj = _strip_package_root_markers(config_obj, rel_path)
+            found_jsons = _record_candidates(_iter_strings(scanned_obj), base_dirs)
             for jpath in found_jsons:
                 if jpath not in visited_config_jsons:
                     pending_config_jsons.append(jpath)
