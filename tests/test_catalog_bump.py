@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import subprocess
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import ClassVar
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1481,6 +1483,459 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
     def test_fails_closed_on_missing_commit(self) -> None:
         reasons = cb.inspect_plugin_diff(self.repo, self.base, "f" * 40, "")
         self.assertTrue(any("failed closed" in r for r in reasons), reasons)
+
+    # --- #24: package-root markers and nested capability keys -------------
+
+    ROOT_MARKER_FILES: ClassVar[dict[str, str]] = {
+        ".claude-plugin/marketplace.json": json.dumps(
+            {"name": "demo", "plugins": [{"name": "demo", "source": "./", "category": "docs"}]},
+            indent=2,
+        ),
+        ".cursor-plugin/marketplace.json": json.dumps(
+            {"name": "demo", "plugins": [{"name": "demo", "source": "."}]}, indent=2
+        ),
+        ".agents/plugins/marketplace.json": json.dumps(
+            {"name": "demo", "plugins": [{"name": "demo", "source": {"source": "local", "path": "./"}}]},
+            indent=2,
+        ),
+    }
+
+    def _docs_only_edit(self, prefix: str = "") -> str:
+        return _commit(
+            self.repo,
+            {
+                f"{prefix}README.md": "# Demo, now with more words\n",
+                f"{prefix}skills/demo/SKILL.md": self.base_skill_md + "\nMore guidance.\n",
+            },
+            "docs-only edit",
+        )
+
+    def _inspect_with_yaml(self, old: str, new: str, subpath: str) -> list[str]:
+        with mock.patch.object(
+            cb,
+            "_load_yaml_no_dupes",
+            return_value={"name": "demo", "description": "Demo skill"},
+        ):
+            return cb.inspect_plugin_diff(self.repo, old, new, subpath)
+
+    def test_whole_repo_marketplace_root_marker_allows_docs_only_edit(self) -> None:
+        _git(self.repo, "checkout", "-q", "-B", "root-marker", self.base)
+        marker_base = _commit(self.repo, dict(self.ROOT_MARKER_FILES), "self-referencing marketplaces")
+        docs_edit = self._docs_only_edit()
+        self.assertEqual(self._inspect_with_yaml(marker_base, docs_edit, ""), [])
+
+        # A missing YAML parser still holds auto-merge for the same docs-only edit.
+        with mock.patch.object(cb, "_load_yaml_no_dupes", return_value=None):
+            reasons = cb.inspect_plugin_diff(self.repo, marker_base, docs_edit, "")
+        self.assertTrue(any("PyYAML" in r for r in reasons), reasons)
+
+        # A failed lookup still fails closed.
+        reasons = cb.inspect_plugin_diff(self.repo, marker_base, "e" * 40, "")
+        self.assertTrue(any("failed closed" in r for r in reasons), reasons)
+
+    def test_subpath_marketplace_root_marker_allows_docs_only_edit(self) -> None:
+        _git(self.repo, "checkout", "-q", "-B", "root-marker-sub", self.base)
+        files = {f"plugin/{rel}": text for rel, text in self.ROOT_MARKER_FILES.items()}
+        files["plugin/.claude-plugin/plugin.json"] = json.dumps({"name": "demo", "version": "1.0.0"})
+        files["plugin/README.md"] = "# Plugin\n"
+        files["plugin/skills/demo/SKILL.md"] = self.base_skill_md
+        marker_base = _commit(self.repo, files, "subpath plugin with marketplaces")
+        docs_edit = self._docs_only_edit("plugin/")
+        self.assertEqual(self._inspect_with_yaml(marker_base, docs_edit, "plugin"), [])
+
+    def test_root_marker_exemption_is_narrow(self) -> None:
+        root_reason = "points to repository root"
+        cases: list[tuple[str, dict[str, str], str]] = [
+            (
+                "unrecognized-location",
+                {"docs/marketplace.json": json.dumps({"plugins": [{"name": "demo", "source": "./"}]})},
+                root_reason,
+            ),
+            (
+                "other-key",
+                {
+                    ".claude-plugin/marketplace.json": json.dumps(
+                        {"plugins": [{"name": "demo", "source": "./", "homepage": "./"}]}
+                    )
+                },
+                root_reason,
+            ),
+            (
+                "plugin-root-set",
+                {
+                    ".claude-plugin/marketplace.json": json.dumps(
+                        {"metadata": {"pluginRoot": "./"}, "plugins": [{"name": "demo", "source": "./"}]}
+                    )
+                },
+                root_reason,
+            ),
+            (
+                "local-source-extra-key",
+                {
+                    ".agents/plugins/marketplace.json": json.dumps(
+                        {"plugins": [{"source": {"source": "local", "path": "./", "command": "run"}}]}
+                    )
+                },
+                root_reason,
+            ),
+            (
+                "plugins-not-a-list",
+                {".claude-plugin/marketplace.json": json.dumps({"plugins": {"source": "./"}})},
+                root_reason,
+            ),
+            (
+                "runnable-root-reference",
+                {
+                    ".claude-plugin/plugin.json": json.dumps({"name": "demo", "hooks": "./"}),
+                    ".claude-plugin/marketplace.json": self.ROOT_MARKER_FILES[".claude-plugin/marketplace.json"],
+                },
+                root_reason,
+            ),
+            (
+                "malformed-marketplace",
+                {".claude-plugin/marketplace.json": "{not json"},
+                "unreadable or invalid config",
+            ),
+            (
+                "duplicate-key-marketplace",
+                {
+                    ".claude-plugin/marketplace.json": (
+                        '{"plugins": [{"name": "a", "source": "./hooks/run.sh"}], '
+                        '"plugins": [{"name": "demo", "source": "./"}]}'
+                    )
+                },
+                "duplicate JSON key",
+            ),
+            (
+                "non-dict-metadata",
+                {
+                    ".claude-plugin/marketplace.json": json.dumps(
+                        {"metadata": ["unexpected"], "plugins": [{"name": "demo", "source": "./"}]}
+                    )
+                },
+                root_reason,
+            ),
+        ]
+        for name, files, expected in cases:
+            with self.subTest(case=name):
+                _git(self.repo, "checkout", "-q", "-B", f"narrow-{name}", self.base)
+                case_base = _commit(self.repo, files, f"{name} base")
+                docs_edit = self._docs_only_edit()
+                reasons = self._inspect_with_yaml(case_base, docs_edit, "")
+                self.assertTrue(any(expected in r for r in reasons), reasons)
+
+    def test_root_marker_old_and_new_versions_and_other_blocks(self) -> None:
+        marker_rel = ".claude-plugin/marketplace.json"
+        marker_text = self.ROOT_MARKER_FILES[marker_rel]
+
+        # Marker added by the new version: the marketplace file itself still blocks.
+        _git(self.repo, "checkout", "-q", "-B", "marker-added", self.base)
+        added = _commit(self.repo, {marker_rel: marker_text}, "add marketplace")
+        reasons = self._inspect_with_yaml(self.base, added, "")
+        self.assertTrue(any(marker_rel in r for r in reasons), reasons)
+
+        # Marker removed by the new version: the deletion still blocks.
+        _git(self.repo, "rm", "-q", marker_rel)
+        _git(self.repo, "commit", "-q", "-m", "remove marketplace")
+        removed = _git(self.repo, "rev-parse", "HEAD")
+        reasons = self._inspect_with_yaml(added, removed, "")
+        self.assertTrue(any(marker_rel in r for r in reasons), reasons)
+
+        # Runnable root reference only in the old version still blocks.
+        _git(self.repo, "checkout", "-q", "-B", "old-root-ref", self.base)
+        old_hooks = _commit(
+            self.repo,
+            {
+                marker_rel: marker_text,
+                ".claude-plugin/plugin.json": json.dumps({"name": "demo", "hooks": "./"}),
+            },
+            "old runnable root",
+        )
+        new_hooks = _commit(
+            self.repo,
+            {".claude-plugin/plugin.json": json.dumps({"name": "demo"})},
+            "drop runnable root",
+        )
+        reasons = self._inspect_with_yaml(old_hooks, new_hooks, "")
+        self.assertTrue(any("points to repository root" in r for r in reasons), reasons)
+
+        # Changed executable mode next to a valid marker still blocks.
+        _git(self.repo, "checkout", "-q", "-B", "marker-exec", self.base)
+        marker_base = _commit(self.repo, {marker_rel: marker_text}, "marker base")
+        exec_sha = _commit_index_blob(
+            self.repo, marker_base, "README.md", "# Demo\n", "make README executable", mode="100755"
+        )
+        reasons = self._inspect_with_yaml(marker_base, exec_sha, "")
+        self.assertTrue(any("executable file mode" in r for r in reasons), reasons)
+
+        # External symlink target edited next to a valid subpath marker still blocks.
+        _git(self.repo, "checkout", "-q", "-B", "marker-ext", self.base)
+        ext_base = _commit(
+            self.repo,
+            {
+                f"plugin/{marker_rel}": marker_text,
+                "plugin/README.md": "# Plugin\n",
+                "shared/notes.md": "# Shared\n",
+            },
+            "marker with external target",
+            symlinks={"plugin/shared": "../shared"},
+        )
+        ext_edit = _commit(self.repo, {"shared/notes.md": "# Shared v2\n"}, "edit external target")
+        reasons = self._inspect_with_yaml(ext_base, ext_edit, "plugin")
+        self.assertTrue(any("external symlink target" in r for r in reasons), reasons)
+
+        # Sibling non-root source next to a valid root marker still tracks that sibling target.
+        _git(self.repo, "checkout", "-q", "-B", "marker-sibling", self.base)
+        sibling_manifest = json.dumps(
+            {
+                "name": "demo",
+                "plugins": [
+                    {"name": "demo", "source": "./"},
+                    {"name": "other", "source": "./extras/other"},
+                ],
+            },
+            indent=2,
+        )
+        sib_base = _commit(
+            self.repo,
+            {marker_rel: sibling_manifest, "extras/other/README.md": "# Other\n"},
+            "marker plus sibling source",
+        )
+        sib_edit = _commit(self.repo, {"extras/other/README.md": "# Other v2\n"}, "edit sibling target")
+        reasons = self._inspect_with_yaml(sib_base, sib_edit, "")
+        self.assertTrue(any("manifest-referenced path 'extras/other'" in r for r in reasons), reasons)
+
+    def test_blocks_nested_capability_metadata_keys(self) -> None:
+        benign_fm = "name: demo\ndescription: Demo\nmetadata:\n  author: someone\n  version: \"1.0\"\n  hermes:\n    tags:\n      - docs"
+        parsed = {
+            benign_fm: {
+                "name": "demo",
+                "description": "Demo",
+                "metadata": {"author": "someone", "version": "1.0", "hermes": {"tags": ["docs"]}},
+            },
+            "name: demo\ndescription: Demo\nmetadata:\n  allowed-tools: Bash": {
+                "name": "demo",
+                "description": "Demo",
+                "metadata": {"allowed-tools": "Bash"},
+            },
+            "name: demo\ndescription: Demo\nmetadata:\n  claude:\n    Allowed_Tools: Bash": {
+                "name": "demo",
+                "description": "Demo",
+                "metadata": {"claude": {"Allowed_Tools": "Bash"}},
+            },
+            "name: demo\ndescription: Demo\nmetadata:\n  clients:\n    - tools: [Bash]": {
+                "name": "demo",
+                "description": "Demo",
+                "metadata": {"clients": [{"tools": ["Bash"]}]},
+            },
+            "name: demo\ndescription: Demo\ncompatibility:\n  permissions: all": {
+                "name": "demo",
+                "description": "Demo",
+                "compatibility": {"permissions": "all"},
+            },
+            "name: demo\ndescription: Demo\nmetadata:\n  openclaw:\n    install: brew foo": {
+                "name": "demo",
+                "description": "Demo",
+                "metadata": {"openclaw": {"install": "brew foo"}},
+            },
+            "name: demo\ndescription: Demo\nmetadata:\n  mcp:\n    server: http://example.invalid": {
+                "name": "demo",
+                "description": "Demo",
+                "metadata": {"mcp": {"server": "http://example.invalid"}},
+            },
+            "name: demo\ndescription: Demo\nmetadata:\n  shell: bash": {
+                "name": "demo",
+                "description": "Demo",
+                "metadata": {"shell": "bash"},
+            },
+        }
+
+        def fake_yaml(text: str, path: str) -> object:
+            return parsed[text]
+
+        def skill(fm: str, body: str = "# Demo\n") -> str:
+            return f"---\n{fm}\n---\n\n{body}"
+
+        _git(self.repo, "checkout", "-q", "-B", "meta-benign", self.base)
+        benign_base = _commit(self.repo, {"skills/meta/SKILL.md": skill(benign_fm)}, "benign metadata")
+        benign_edit = _commit(
+            self.repo, {"skills/meta/SKILL.md": skill(benign_fm, "# Demo v2\n")}, "benign edit"
+        )
+        with mock.patch.object(cb, "_load_yaml_no_dupes", side_effect=fake_yaml):
+            self.assertEqual(cb.inspect_plugin_diff(self.repo, benign_base, benign_edit, ""), [])
+
+        for fm in [k for k in parsed if k != benign_fm]:
+            for prefix, subpath in (("", ""), ("plugin/", "plugin")):
+                with self.subTest(fm=fm, subpath=subpath):
+                    rel = f"{prefix}skills/meta/SKILL.md"
+                    _git(self.repo, "checkout", "-q", "-B", "meta-new", self.base)
+                    old = _commit(self.repo, {rel: skill(benign_fm)}, "benign")
+                    new = _commit(self.repo, {rel: skill(fm)}, "capability in new")
+                    with mock.patch.object(cb, "_load_yaml_no_dupes", side_effect=fake_yaml):
+                        reasons = cb.inspect_plugin_diff(self.repo, old, new, subpath)
+                        self.assertTrue(
+                            any("nested YAML frontmatter key" in r and "(new)" in r for r in reasons),
+                            reasons,
+                        )
+                    # The same key in the old version only still holds auto-merge.
+                    removed = _commit(self.repo, {rel: skill(benign_fm)}, "capability removed")
+                    with mock.patch.object(cb, "_load_yaml_no_dupes", side_effect=fake_yaml):
+                        reasons = cb.inspect_plugin_diff(self.repo, new, removed, subpath)
+                        self.assertTrue(
+                            any("nested YAML frontmatter key" in r and "(old)" in r for r in reasons),
+                            reasons,
+                        )
+
+        # Malformed nested metadata YAML still holds auto-merge.
+        _git(self.repo, "checkout", "-q", "-B", "meta-malformed", self.base)
+        mal_base = _commit(self.repo, {"skills/meta/SKILL.md": skill(benign_fm)}, "benign base")
+        mal_edit = _commit(
+            self.repo,
+            {
+                "skills/meta/SKILL.md": (
+                    "---\nname: demo\ndescription: Demo\nmetadata:\n  author: \"unclosed\n---\n\n# Demo\n"
+                )
+            },
+            "malformed nested metadata",
+        )
+        with mock.patch.object(cb, "_load_yaml_no_dupes", side_effect=fake_yaml):
+            reasons = cb.inspect_plugin_diff(self.repo, mal_base, mal_edit, "")
+        self.assertTrue(any("malformed YAML" in r for r in reasons), reasons)
+
+        # Flow-collection aliases and !!omap/!!pairs/!!set tags are rejected before PyYAML.
+        for bad_fm in (
+            "name: demo\ndescription: Demo\nmetadata: [&self [*self]]",
+            "name: demo\ndescription: Demo\nmetadata: {\n  a: !!omap [{x: {allowed-tools: Bash}}]\n}",
+            "name: demo\ndescription: Demo\nmetadata: {\n  a: !!set {allowed-tools}\n}",
+            "name: demo\ndescription: Demo\nmetadata:\n  <<: *self",
+        ):
+            with self.subTest(bad_fm=bad_fm):
+                err = cb._check_frontmatter(skill(bad_fm), "SKILL.md", require_frontmatter=True)
+                self.assertIsNotNone(err)
+                self.assertTrue(
+                    "anchor/alias/tag" in (err or "") or "directive/tag/merge" in (err or ""),
+                    err,
+                )
+
+        # Benign unquoted plain scalars containing bracketed/braced syntax must stay allowed.
+        for benign_desc in (
+            "Lint {*.js,*.ts} files in a repository",
+            "Use GitHub alerts [!NOTE] and [!WARNING] in docs",
+            "Highlight [**important**] notes in markdown",
+            "Match glob patterns like [*.py] and [!test]",
+            "Support Rust borrows [&str] and pointers [*const T]",
+        ):
+            with self.subTest(benign_desc=benign_desc):
+                fm_text = f"name: demo\ndescription: {benign_desc}"
+                with mock.patch.object(
+                    cb,
+                    "_load_yaml_no_dupes",
+                    return_value={"name": "demo", "description": benign_desc},
+                ):
+                    self.assertIsNone(
+                        cb._check_frontmatter(skill(fm_text), "SKILL.md", require_frontmatter=True)
+                    )
+
+        # Direct traversal checks: cyclic containers, aliased DAGs, non-str keys (e.g. !!binary),
+        # tuple/set (!!omap/!!set), nested duplicate-key error propagation, and benign date scalars.
+        cyclic: list[object] = []
+        cyclic.append(cyclic)
+        self.assertIn(
+            "cyclic or aliased",
+            cb._check_nested_frontmatter_value(cyclic, "metadata", "SKILL.md") or "",
+        )
+
+        shared = ["x"]
+        self.assertIn(
+            "cyclic or aliased",
+            cb._check_nested_frontmatter_value([shared, shared], "metadata", "SKILL.md") or "",
+        )
+
+        self.assertIn(
+            "unsupported YAML mapping key type 'bytes'",
+            cb._check_nested_frontmatter_value({b"allowed-tools": "Bash"}, "metadata", "SKILL.md") or "",
+        )
+        self.assertIn(
+            "unsupported YAML mapping key type 'int'",
+            cb._check_nested_frontmatter_value({1: "x"}, "metadata", "SKILL.md") or "",
+        )
+
+        omap_like = [("x", {"allowed-tools": "Bash"})]
+        self.assertIn(
+            "unsupported YAML value type",
+            cb._check_nested_frontmatter_value(omap_like, "metadata", "SKILL.md") or "",
+        )
+        self.assertIn(
+            "unsupported YAML value type",
+            cb._check_nested_frontmatter_value({"allowed-tools"}, "metadata", "SKILL.md") or "",
+        )
+        self.assertIsNone(
+            cb._check_nested_frontmatter_value(
+                {"updated": datetime.date(2026, 12, 26), "tags": ["a & b", "fast!"]},
+                "metadata",
+                "SKILL.md",
+            )
+        )
+
+        with mock.patch.object(
+            cb,
+            "_load_yaml_no_dupes",
+            side_effect=cb.CatalogError("SKILL.md: duplicate YAML key 'author'"),
+        ):
+            dupe_err = cb._check_frontmatter(skill(benign_fm), "SKILL.md", require_frontmatter=True)
+        self.assertIn("duplicate YAML key", dupe_err or "")
+
+    def test_blocks_client_config_json_in_data_dirs(self) -> None:
+        for rel, subpath in (
+            ("docs/settings.local.json", ""),
+            ("examples/opencode.json", ""),
+            ("references/claude_desktop_config.json", ""),
+            ("plugin/docs/settings.local.json", "plugin"),
+            ("plugin/examples/opencode.json", "plugin"),
+        ):
+            with self.subTest(rel=rel):
+                _git(self.repo, "checkout", "-q", "-B", f"cfg-{rel.replace('/', '-')}", self.base)
+                base_with_plugin = _commit(self.repo, {"plugin/README.md": "# Plugin\n"}, "plugin dir")
+                added = _commit(self.repo, {rel: '{"permissions": {}}\n'}, "add config")
+                reasons_add = cb.inspect_plugin_diff(self.repo, base_with_plugin, added, subpath)
+                self.assertTrue(any("sensitive MCP/hooks/config file" in r for r in reasons_add), reasons_add)
+
+                edited = _commit(self.repo, {rel: '{"permissions": {"allow": ["Bash(*)"]}}\n'}, "edit config")
+                reasons_mod = cb.inspect_plugin_diff(self.repo, added, edited, subpath)
+                self.assertTrue(any("sensitive MCP/hooks/config file" in r for r in reasons_mod), reasons_mod)
+
+                _git(self.repo, "rm", "-q", rel)
+                _git(self.repo, "commit", "-q", "-m", "remove config")
+                removed = _git(self.repo, "rev-parse", "HEAD")
+                reasons_del = cb.inspect_plugin_diff(self.repo, edited, removed, subpath)
+                self.assertTrue(any("sensitive MCP/hooks/config file" in r for r in reasons_del), reasons_del)
+
+        # An unchanged .claude/settings.local.json still tracks its referenced paths and flags symlinks.
+        _git(self.repo, "checkout", "-q", "-B", "cfg-local-ref", self.base)
+        ref_base = _commit(
+            self.repo,
+            {
+                ".claude/settings.local.json": json.dumps(
+                    {"hooks": {"PreToolUse": [{"command": "python3 ./docs/policy.json"}]}}
+                ),
+                "docs/policy.json": '{"allow": true}\n',
+            },
+            "unchanged settings.local.json referencing docs/policy.json",
+        )
+        ref_edit = _commit(self.repo, {"docs/policy.json": '{"allow": false}\n'}, "edit referenced policy")
+        reasons_ref = cb.inspect_plugin_diff(self.repo, ref_base, ref_edit, "")
+        self.assertTrue(any("manifest-referenced path 'docs/policy.json'" in r for r in reasons_ref), reasons_ref)
+
+        _git(self.repo, "checkout", "-q", "-B", "cfg-local-symlink", self.base)
+        sym_base = _commit(
+            self.repo,
+            {"README.md": "# Demo\n", "docs/real.json": "{}\n"},
+            "symlinked settings.local.json",
+            symlinks={".claude/settings.local.json": "../docs/real.json"},
+        )
+        sym_edit = _commit(self.repo, {"README.md": "# Demo v2\n"}, "benign edit")
+        reasons_sym = cb.inspect_plugin_diff(self.repo, sym_base, sym_edit, "")
+        self.assertTrue(any("symlinked manifest/hook/config file" in r for r in reasons_sym), reasons_sym)
 
 
 if __name__ == "__main__":

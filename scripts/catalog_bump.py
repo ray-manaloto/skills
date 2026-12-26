@@ -17,6 +17,7 @@ printed or logged.
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import posixpath
@@ -56,6 +57,11 @@ SENSITIVE_FILENAMES = frozenset(
         "lsp.json",
         "settings.json",
         "gemini-extension.json",
+        # Agent client configs that can grant permissions, hooks or MCP servers
+        # even when they sit in a docs/ or examples/ data directory.
+        "settings.local.json",
+        "opencode.json",
+        "claude_desktop_config.json",
     }
 )
 SENSITIVE_MANIFEST_KEYS = frozenset(
@@ -73,13 +79,56 @@ HOOK_AND_CONFIG_REF_FILENAMES = frozenset(
         ".lsp.json",
         "lsp.json",
         "settings.json",
+        "settings.local.json",
         "gemini-extension.json",
         "marketplace.json",
     }
 )
+# Marketplace manifests, relative to the plugin root, whose `plugins[].source`
+# may name the plugin root itself as a declarative package marker.
+MARKETPLACE_MANIFEST_PATHS = frozenset(
+    {
+        ".claude-plugin/marketplace.json",
+        ".cursor-plugin/marketplace.json",
+        ".agents/plugins/marketplace.json",
+    }
+)
+PACKAGE_ROOT_MARKERS = frozenset({"./", "."})
 FRONTMATTER_SCAN_DIRS = frozenset({"agents", "commands", "skills"})
 ALLOWED_FRONTMATTER_KEYS = frozenset(
     {"name", "description", "license", "metadata", "compatibility"}
+)
+# Capability-bearing keys refused anywhere inside an allowed frontmatter value
+# (for example `metadata.allowed-tools`). Compared lowercased without `-`, `_`
+# or whitespace.
+NESTED_CAPABILITY_KEYS = frozenset(
+    {
+        "allowedtools",
+        "disallowedtools",
+        "tools",
+        "hooks",
+        "mcp",
+        "mcpservers",
+        "lsp",
+        "lspservers",
+        "permissionmode",
+        "permissions",
+        "permission",
+        "shell",
+        "install",
+        "userconfig",
+        "workflows",
+        "monitors",
+    }
+)
+ALLOWED_YAML_SCALAR_TYPES = (
+    str,
+    int,
+    float,
+    bool,
+    type(None),
+    datetime.date,
+    datetime.datetime,
 )
 SHELL_INJECTION_RE = re.compile(r"!`|^(?:[ \t>*+-]|\d+\.)*(?:`{3,}|~{3,})!", re.MULTILINE)
 ALLOWED_EXTENSIONLESS_TEXT_FILES = frozenset({"license", "notice", "copying"})
@@ -732,24 +781,40 @@ def _check_manifest_change(
 
 
 def _load_yaml_no_dupes(text: str, path: str) -> object | None:
-    """Parse YAML using PyYAML with duplicate-key rejection; return None if PyYAML absent."""
+    """Parse YAML via PyYAML rejecting duplicates, anchors, aliases, explicit tags, and merges.
+
+    Returns None when PyYAML is not installed.
+    """
     try:
         import yaml  # type: ignore[import-untyped]
     except ImportError:
         return None
 
     class NoDupesSafeLoader(yaml.SafeLoader):
-        pass
+        def compose_node(self, parent: object, index: object) -> object:
+            if self.check_event(yaml.AliasEvent):
+                raise CatalogError(f"{path}: unsupported YAML alias")
+            event = self.peek_event()
+            anchor = getattr(event, "anchor", None)
+            if anchor:
+                raise CatalogError(f"{path}: unsupported YAML anchor {anchor!r}")
+            tag = getattr(event, "tag", None)
+            if tag is not None:
+                raise CatalogError(f"{path}: unsupported YAML tag {tag!r}")
+            return super().compose_node(parent, index)
 
     def construct_mapping(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict:
-        loader.flatten_mapping(node)
         mapping: dict = {}
         for key_node, value_node in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                raise CatalogError(f"{path}: unsupported YAML merge key '<<'")
             key = loader.construct_object(key_node, deep=deep)
             try:
                 hash(key)
             except TypeError as exc:
                 raise CatalogError(f"{path}: unhashable YAML key: {exc}") from None
+            if key == "<<":
+                raise CatalogError(f"{path}: unsupported YAML merge key '<<'")
             if key in mapping:
                 raise CatalogError(f"{path}: duplicate YAML key {key!r}")
             mapping[key] = loader.construct_object(value_node, deep=deep)
@@ -803,14 +868,24 @@ def _validate_yaml_subset_syntax(lines: list[str], path: str, *, require_mapping
             if ch == "#" and (i == 0 or segment[i - 1] in (" ", "\t")):
                 return None
             at_scalar_start = i == 0 or segment[i - 1] in (" ", "\t", "[", "{", ",", ":")
+            if flow_stack and at_scalar_start:
+                if ch == "!":
+                    return f"{path}: unsupported YAML anchor/alias/tag"
+                if (
+                    ch in ("&", "*")
+                    and i + 1 < n
+                    and not segment[i + 1].isspace()
+                    and segment[i + 1] not in (",", "]", "}")
+                ):
+                    return f"{path}: unsupported YAML anchor/alias/tag"
             if ch == "'" and at_scalar_start:
                 in_single = True
             elif ch == '"' and at_scalar_start:
                 in_double = True
-            elif ch in ("[", "{"):
+            elif ch in ("[", "{") and (flow_stack or i == 0):
                 flow_stack.append(ch)
-            elif ch in ("]", "}"):
-                if not flow_stack or closing_for[flow_stack[-1]] != ch:
+            elif ch in ("]", "}") and flow_stack:
+                if closing_for[flow_stack[-1]] != ch:
                     return f"{path}: malformed YAML (mismatched {ch!r})"
                 flow_stack.pop()
             i += 1
@@ -872,6 +947,8 @@ def _validate_yaml_subset_syntax(lines: list[str], path: str, *, require_mapping
                     return f"{path}: malformed YAML scalar containing unquoted colon in {key!r}"
                 continue
             else:
+                if stripped.startswith(("&", "*", "!", "<<:")):
+                    return f"{path}: unsupported YAML directive/tag/merge"
                 kv = FRONTMATTER_KEY_RE.match(stripped)
                 if kv:
                     val = (kv.group(2) or "").strip()
@@ -926,6 +1003,48 @@ def _validate_yaml_subset_syntax(lines: list[str], path: str, *, require_mapping
         return f"{path}: malformed YAML (unterminated quoted string)"
     if flow_stack:
         return f"{path}: malformed YAML (unterminated flow collection {flow_stack[-1]!r})"
+    return None
+
+
+def _check_nested_frontmatter_value(
+    value: object,
+    trail: str,
+    path: str,
+    *,
+    seen_containers: set[int] | None = None,
+) -> str | None:
+    """Fail closed on nested capability keys, cyclic/aliased containers, or exotic YAML types."""
+    seen = seen_containers if seen_containers is not None else set()
+    stack: list[tuple[object, str]] = [(value, trail)]
+    while stack:
+        current, where = stack.pop()
+        cur_type = type(current)
+        if cur_type in ALLOWED_YAML_SCALAR_TYPES:
+            continue
+        if cur_type is dict:
+            obj_id = id(current)
+            if obj_id in seen:
+                return f"{path}: cyclic or aliased YAML container at {where!r}"
+            seen.add(obj_id)
+            for key, child in current.items():
+                if type(key) is not str:
+                    return (
+                        f"{path}: unsupported YAML mapping key type "
+                        f"{type(key).__name__!r} at {where!r}"
+                    )
+                child_where = f"{where}.{key}"
+                if re.sub(r"[-_\s]", "", key.lower()) in NESTED_CAPABILITY_KEYS:
+                    return f"{path}: nested YAML frontmatter key {child_where!r} is outside auto-merge allowlist"
+                stack.append((child, child_where))
+        elif cur_type is list:
+            obj_id = id(current)
+            if obj_id in seen:
+                return f"{path}: cyclic or aliased YAML container at {where!r}"
+            seen.add(obj_id)
+            for idx, child in enumerate(current):
+                stack.append((child, f"{where}[{idx}]"))
+        else:
+            return f"{path}: unsupported YAML value type {cur_type.__name__!r} at {where!r}"
     return None
 
 
@@ -989,6 +1108,13 @@ def _check_frontmatter(
     for key in parsed:
         if not isinstance(key, str) or key.lower() not in ALLOWED_FRONTMATTER_KEYS:
             return f"{path}: YAML frontmatter key {key!r} is outside auto-merge allowlist"
+    seen_containers: set[int] = {id(parsed)}
+    for key, value in parsed.items():
+        nested_err = _check_nested_frontmatter_value(
+            value, key, path, seen_containers=seen_containers
+        )
+        if nested_err is not None:
+            return nested_err
     if require_frontmatter:
         lowered = {k.lower(): v for k, v in parsed.items() if isinstance(k, str)}
         for req_key in ("name", "description"):
@@ -1277,6 +1403,45 @@ def _extract_candidate_paths(value: str, base_dirs: list[str]) -> tuple[set[str]
     return candidates, reasons
 
 
+def _is_package_root_marker(value: object) -> bool:
+    return isinstance(value, str) and value in PACKAGE_ROOT_MARKERS
+
+
+def _strip_package_root_markers(config_obj: object, rel_path: str) -> object:
+    """Drop declarative package-root `source` markers from a recognized marketplace.
+
+    Only `plugins[].source == "./"` (or `"."`) and the Codex form
+    `plugins[].source == {"source": "local", "path": "./"}` count, and only in a
+    marketplace manifest at a recognized location relative to the plugin root
+    without `metadata.pluginRoot`. Such a marker names the plugin root, which the
+    diff always covers (the whole diff for a whole repository, the subpath
+    otherwise). Every other string, including any other root reference, stays
+    for the path scanner.
+    """
+    if rel_path not in MARKETPLACE_MANIFEST_PATHS or not isinstance(config_obj, dict):
+        return config_obj
+    metadata = config_obj.get("metadata")
+    if metadata is not None and (not isinstance(metadata, dict) or "pluginRoot" in metadata):
+        return config_obj
+    plugins = config_obj.get("plugins")
+    if not isinstance(plugins, list):
+        return config_obj
+    stripped: list[object] = []
+    for entry in plugins:
+        if isinstance(entry, dict):
+            source = entry.get("source")
+            is_marker = _is_package_root_marker(source) or (
+                isinstance(source, dict)
+                and set(source) == {"source", "path"}
+                and source.get("source") == "local"
+                and _is_package_root_marker(source.get("path"))
+            )
+            if is_marker:
+                entry = {k: v for k, v in entry.items() if k != "source"}
+        stripped.append(entry)
+    return {**config_obj, "plugins": stripped}
+
+
 def _collect_manifest_referenced_paths(
     repo_dir: Path,
     commit: str,
@@ -1355,7 +1520,13 @@ def _collect_manifest_referenced_paths(
                     if jpath not in visited_config_jsons:
                         pending_config_jsons.append(jpath)
         else:
-            found_jsons = _record_candidates(_iter_strings(config_obj), base_dirs)
+            if subpath:
+                sub_prefix = f"{subpath.rstrip('/')}/"
+                rel_path = path[len(sub_prefix) :] if path.startswith(sub_prefix) else ""
+            else:
+                rel_path = path
+            scanned_obj = _strip_package_root_markers(config_obj, rel_path)
+            found_jsons = _record_candidates(_iter_strings(scanned_obj), base_dirs)
             for jpath in found_jsons:
                 if jpath not in visited_config_jsons:
                     pending_config_jsons.append(jpath)
