@@ -1807,14 +1807,37 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             "name: demo\ndescription: Demo\nmetadata: [&self [*self]]",
             "name: demo\ndescription: Demo\nmetadata: {\n  a: !!omap [{x: {allowed-tools: Bash}}]\n}",
             "name: demo\ndescription: Demo\nmetadata: {\n  a: !!set {allowed-tools}\n}",
+            "name: demo\ndescription: Demo\nmetadata:\n  <<: *self",
         ):
             with self.subTest(bad_fm=bad_fm):
                 err = cb._check_frontmatter(skill(bad_fm), "SKILL.md", require_frontmatter=True)
                 self.assertIsNotNone(err)
-                self.assertIn("anchor/alias/tag", err or "")
+                self.assertTrue(
+                    "anchor/alias/tag" in (err or "") or "directive/tag/merge" in (err or ""),
+                    err,
+                )
 
-        # Direct traversal checks: cyclic containers, aliased DAGs, tuple/set (!!omap/!!set),
-        # nested duplicate-key CatalogError propagation, and benign datetime.date scalars.
+        # Benign unquoted plain scalars containing bracketed/braced syntax must stay allowed.
+        for benign_desc in (
+            "Lint {*.js,*.ts} files in a repository",
+            "Use GitHub alerts [!NOTE] and [!WARNING] in docs",
+            "Highlight [**important**] notes in markdown",
+            "Match glob patterns like [*.py] and [!test]",
+            "Support Rust borrows [&str] and pointers [*const T]",
+        ):
+            with self.subTest(benign_desc=benign_desc):
+                fm_text = f"name: demo\ndescription: {benign_desc}"
+                with mock.patch.object(
+                    cb,
+                    "_load_yaml_no_dupes",
+                    return_value={"name": "demo", "description": benign_desc},
+                ):
+                    self.assertIsNone(
+                        cb._check_frontmatter(skill(fm_text), "SKILL.md", require_frontmatter=True)
+                    )
+
+        # Direct traversal checks: cyclic containers, aliased DAGs, non-str keys (e.g. !!binary),
+        # tuple/set (!!omap/!!set), nested duplicate-key error propagation, and benign date scalars.
         cyclic: list[object] = []
         cyclic.append(cyclic)
         self.assertIn(
@@ -1826,6 +1849,15 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
         self.assertIn(
             "cyclic or aliased",
             cb._check_nested_frontmatter_value([shared, shared], "metadata", "SKILL.md") or "",
+        )
+
+        self.assertIn(
+            "unsupported YAML mapping key type 'bytes'",
+            cb._check_nested_frontmatter_value({b"allowed-tools": "Bash"}, "metadata", "SKILL.md") or "",
+        )
+        self.assertIn(
+            "unsupported YAML mapping key type 'int'",
+            cb._check_nested_frontmatter_value({1: "x"}, "metadata", "SKILL.md") or "",
         )
 
         omap_like = [("x", {"allowed-tools": "Bash"})]

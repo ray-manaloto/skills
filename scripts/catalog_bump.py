@@ -781,24 +781,40 @@ def _check_manifest_change(
 
 
 def _load_yaml_no_dupes(text: str, path: str) -> object | None:
-    """Parse YAML using PyYAML with duplicate-key rejection; return None if PyYAML absent."""
+    """Parse YAML via PyYAML rejecting duplicates, anchors, aliases, explicit tags, and merges.
+
+    Returns None when PyYAML is not installed.
+    """
     try:
         import yaml  # type: ignore[import-untyped]
     except ImportError:
         return None
 
     class NoDupesSafeLoader(yaml.SafeLoader):
-        pass
+        def compose_node(self, parent: object, index: object) -> object:
+            if self.check_event(yaml.AliasEvent):
+                raise CatalogError(f"{path}: unsupported YAML alias")
+            event = self.peek_event()
+            anchor = getattr(event, "anchor", None)
+            if anchor:
+                raise CatalogError(f"{path}: unsupported YAML anchor {anchor!r}")
+            tag = getattr(event, "tag", None)
+            if tag is not None:
+                raise CatalogError(f"{path}: unsupported YAML tag {tag!r}")
+            return super().compose_node(parent, index)
 
     def construct_mapping(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict:
-        loader.flatten_mapping(node)
         mapping: dict = {}
         for key_node, value_node in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                raise CatalogError(f"{path}: unsupported YAML merge key '<<'")
             key = loader.construct_object(key_node, deep=deep)
             try:
                 hash(key)
             except TypeError as exc:
                 raise CatalogError(f"{path}: unhashable YAML key: {exc}") from None
+            if key == "<<":
+                raise CatalogError(f"{path}: unsupported YAML merge key '<<'")
             if key in mapping:
                 raise CatalogError(f"{path}: duplicate YAML key {key!r}")
             mapping[key] = loader.construct_object(value_node, deep=deep)
@@ -866,10 +882,10 @@ def _validate_yaml_subset_syntax(lines: list[str], path: str, *, require_mapping
                 in_single = True
             elif ch == '"' and at_scalar_start:
                 in_double = True
-            elif ch in ("[", "{"):
+            elif ch in ("[", "{") and (flow_stack or i == 0):
                 flow_stack.append(ch)
-            elif ch in ("]", "}"):
-                if not flow_stack or closing_for[flow_stack[-1]] != ch:
+            elif ch in ("]", "}") and flow_stack:
+                if closing_for[flow_stack[-1]] != ch:
                     return f"{path}: malformed YAML (mismatched {ch!r})"
                 flow_stack.pop()
             i += 1
@@ -931,6 +947,8 @@ def _validate_yaml_subset_syntax(lines: list[str], path: str, *, require_mapping
                     return f"{path}: malformed YAML scalar containing unquoted colon in {key!r}"
                 continue
             else:
+                if stripped.startswith(("&", "*", "!", "<<:")):
+                    return f"{path}: unsupported YAML directive/tag/merge"
                 kv = FRONTMATTER_KEY_RE.match(stripped)
                 if kv:
                     val = (kv.group(2) or "").strip()
@@ -1009,9 +1027,13 @@ def _check_nested_frontmatter_value(
                 return f"{path}: cyclic or aliased YAML container at {where!r}"
             seen.add(obj_id)
             for key, child in current.items():
-                key_text = str(key)
-                child_where = f"{where}.{key_text}"
-                if re.sub(r"[-_\s]", "", key_text.lower()) in NESTED_CAPABILITY_KEYS:
+                if type(key) is not str:
+                    return (
+                        f"{path}: unsupported YAML mapping key type "
+                        f"{type(key).__name__!r} at {where!r}"
+                    )
+                child_where = f"{where}.{key}"
+                if re.sub(r"[-_\s]", "", key.lower()) in NESTED_CAPABILITY_KEYS:
                     return f"{path}: nested YAML frontmatter key {child_where!r} is outside auto-merge allowlist"
                 stack.append((child, child_where))
         elif cur_type is list:
