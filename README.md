@@ -105,8 +105,9 @@ reported there, never copied. If upstream already matches `main`, an open sync
 pull request is closed.
 
 The pull request merges automatically once `CI Check` passes only when every
-changed file is Markdown or a license file. Any other change, such as a script,
-turns auto-merge off and waits for a person to review the compare links.
+changed file is Markdown or a license file, or when only the recorded upstream
+commit moved. Any other change, such as a script, turns auto-merge off, sets the
+label `ready-for-agent` and waits for a person to review the compare links.
 
 `CI Check` runs `scripts/skills.py check --upstream`. It fails when:
 

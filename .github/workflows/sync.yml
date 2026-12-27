@@ -96,6 +96,12 @@ jobs:
             gh pr create --head "${SYNC_BRANCH}" --base main \
               --title "${commit_title}" --body-file "${RUNNER_TEMP}/body.md"
           fi
+          # The label marks a pull request that waits for a yes.
+          if [[ "${auto_merge}" == "true" ]]; then
+            gh pr edit "${SYNC_BRANCH}" --remove-label ready-for-agent
+          else
+            gh pr edit "${SYNC_BRANCH}" --add-label ready-for-agent
+          fi
           # Only Markdown and license changes merge without review. Scripts
           # and other files wait for a person.
           if [[ "${auto_merge}" == "true" ]]; then
