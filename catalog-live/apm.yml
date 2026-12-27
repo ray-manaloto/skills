@@ -1,0 +1,9 @@
+name: ray-manaloto-skills-catalog-live
+version: 1.0.0
+description: Plugins that apm alone installs on every dotfiles-v2 machine
+dependencies:
+  apm:
+    - git: https://github.com/jdx/mise
+      path: packaging/claude-code/mise
+      ref: fd0af48d3a53b72064f15880e5cd41867b8c353b # v2026.12.20
+      targets: [claude]

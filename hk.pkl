@@ -46,6 +46,10 @@ local const gateSteps: Mapping<String, Step | Group> = new {
     glob = List("apm.yml", "apm.lock.yaml", "catalog/**", "skills/**", "plugins/**", "scripts/apm_audit_gate.py")
     check = "python3 scripts/apm_audit_gate.py"
   }
+  ["apm-audit-live"] = new Step {
+    glob = List("catalog-live/**", "scripts/apm_audit_gate.py")
+    check = "python3 scripts/apm_audit_gate.py --catalog-dir catalog-live"
+  }
   ["catalog-bump-workflow"] = new Step {
     glob = List(".github/workflows/catalog-bump.yml", "scripts/check_catalog_bump_workflow.py")
     check = "python3 scripts/check_catalog_bump_workflow.py"
