@@ -20,7 +20,7 @@ dependencies:
     - openai/plugins/plugins/openai-developers/skills/chatgpt-app-submission#e9ae26d8afef9899c8e7cf6b3d50b1755d337cf3
     - openai/plugins/plugins/openai-developers/skills/openai-api-troubleshooting#e9ae26d8afef9899c8e7cf6b3d50b1755d337cf3
     - git: https://github.com/OthmanAdi/planning-with-files
-      ref: c4f7d19c38c5459c7e37c4ac66399a403963338a
+      ref: b8dcac4a502cf366b1e43fa3c484a049642aa63e
       targets: [claude]
     - anthropics/claude-plugins-official/plugins/plugin-dev#c9308d8f85c0dd11919e9c9620743e5246980241
     - cursor/plugins/harness/pstack/claude-code/skills#3f7f415a493a0d5d42c8a178469f0146e8e7f6a1
