@@ -30,7 +30,7 @@ jobs:
       - name: Install mise
         uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
         with:
-          version: 2026.12.19
+          version: 2026.12.20
           cache: false # Job holds the GitHub App token; do not restore cached tools.
 
       # Reuse the repository's existing GitHub App (same credentials as sync.yml).
