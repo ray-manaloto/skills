@@ -352,10 +352,10 @@ def run_gate(root: Path, catalog_dir: Path, targets: list[str]) -> int:
                 check=False,
                 capture_output=True,
                 text=True,
-                timeout=300,
+                timeout=900,
             )
         except subprocess.TimeoutExpired:
-            print("error: isolated apm install -g timed out after 300s", file=sys.stderr)
+            print("error: isolated apm install -g timed out after 900s", file=sys.stderr)
             return 1
         if install_proc.returncode != 0:
             print(f"error: isolated apm install -g failed (exit {install_proc.returncode})", file=sys.stderr)
