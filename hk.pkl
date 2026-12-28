@@ -1,10 +1,10 @@
-// hk-config v3.0.0 — pinned to immutable commit SHA (tags are movable).
+// hk-config v3.2.1 — pinned to immutable commit SHA (tags are movable).
 amends
-  "https://raw.githubusercontent.com/ray-manaloto/hk-config/7e2e6552f3bb9657499b6fec8488d5c9bb821356/presets.pkl"
+  "https://raw.githubusercontent.com/ray-manaloto/hk-config/3dd72e7212b6592797c04aa07b8301471db7b430/presets.pkl"
 
 import "hk:/Builtins.pkl"
 import
-  "https://raw.githubusercontent.com/ray-manaloto/hk-config/7e2e6552f3bb9657499b6fec8488d5c9bb821356/helpers.pkl"
+  "https://raw.githubusercontent.com/ray-manaloto/hk-config/3dd72e7212b6592797c04aa07b8301471db7b430/helpers.pkl"
 
 recheck_after_fix = true
 
@@ -69,7 +69,16 @@ hooks {
     steps = gateSteps
   }
   ["pre-push"] {
-    steps = gateSteps
+    // Compares the pushed commits with main, so it has nothing to do in the other hooks.
+    steps = (gateSteps) {
+      ["script-reuse"] = (helpers.lintSteps()["script-reuse"]) {
+        // skills/ mirrors other repositories. This replaces the step's default list.
+        env {
+          ["SCRIPT_REUSE_SKIP"] =
+            #"^skills/|(^|/)(tests?|fixtures|vendor|third_party|generated|node_modules|docs)/"#
+        }
+      }
+    }
   }
   ["check"] {
     steps = gateSteps

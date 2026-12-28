@@ -7,7 +7,7 @@ min_version = "2026.12.14"
 apm = "1.0.0"
 betterleaks = "2.0.3"
 ghalint = "1.6.0"
-hk = { version = "2.18.0", workflow = "release.yml" }
+hk = { version = "2.19.0", workflow = "release.yml" }
 # required for npm:semantic-release
 node = "26.15.1"
 "npm:semantic-release" = "26.0.3"
