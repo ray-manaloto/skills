@@ -365,9 +365,6 @@ def cmd_check(upstream: bool) -> None:
     print(f"ok: {len(present)} skills")
 
 
-REVIEW_FREE = re.compile(r"(\.md|/LICENSE(\.txt)?)$")
-
-
 def cmd_update(summary: Path | None, auto_merge_flag: Path | None) -> None:
     sources = load_sources()
     old = json.loads(LOCK_FILE.read_text(encoding="utf-8")) if LOCK_FILE.exists() else None
@@ -383,7 +380,9 @@ def cmd_update(summary: Path | None, auto_merge_flag: Path | None) -> None:
     NOTICE_FILE.write_text(notice_text(sources, commits), encoding="utf-8")
     check_manifests()
     changed = changed_files(old, lock)
-    review_free = bool(changed) and all(REVIEW_FREE.search(f) for f in changed)
+    # Nothing here judges what a changed text tells an agent to do, so every
+    # change waits. Without one, only the recorded upstream commit moved.
+    review_free = not changed
     if summary:
         summary.write_text(
             summary_text(sources, old, lock, unlisted, changed, review_free), encoding="utf-8"
@@ -424,8 +423,8 @@ def summary_text(
     if not review_free:
         lines += [
             "",
-            "**Needs review:** files other than Markdown and license files changed, so",
-            "auto-merge is off. Check the compare links, especially scripts.",
+            "**Needs review:** files changed, so auto-merge is off. Read the changes",
+            "behind the compare links, both texts and scripts.",
         ]
     new_skills = {k: v for k, v in unlisted.items() if v}
     if new_skills:
@@ -443,7 +442,7 @@ def main() -> int:
     update.add_argument(
         "--auto-merge-flag",
         type=Path,
-        help="write true here when only Markdown and license files changed",
+        help="write true here when no mirrored file changed",
     )
     check = sub.add_parser("check")
     check.add_argument("--upstream", action="store_true", help="also rebuild from locked commits")

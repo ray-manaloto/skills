@@ -90,9 +90,11 @@ Per-plugin tracking modes live in [`catalog-sources.toml`](catalog-sources.toml)
 (`track = "tag"` or `track = "branch"`), separate from `sources.toml`.
 [`catalog-bump.yml`](.github/workflows/catalog-bump.yml) runs hourly using
 [`scripts/catalog_bump.py`](scripts/catalog_bump.py) (with a fail-closed diff
-guard and anti-downgrade check). Bumps that pass the guard share the pull
-request on `catalog/auto`, which merges by itself. Every other plugin gets its
-own pull request on `catalog/review-<plugin>` with the label `ready-for-agent`
+guard and anti-downgrade check). The guard also stops every changed text,
+because it cannot judge what a text tells an agent to do. Only the counters in
+`.github/traffic/` pass. Bumps that pass the guard share the pull request on
+`catalog/auto`, which merges by itself. Every other plugin gets its own pull
+request on `catalog/review-<plugin>` with the label `ready-for-agent`
 and waits for a yes. A plugin that is one folder of a larger repository gets no
 bump while that folder stays the same. The comment line above each pin lets these pull requests
 merge independently. If one falls too far behind `main` to be refreshed, the
@@ -129,9 +131,10 @@ the changed files. Upstream skills that are not in `sources.toml` are only
 reported there, never copied. If upstream already matches `main`, an open sync
 pull request is closed.
 
-The pull request merges automatically once `CI Check` passes only when every
-changed file is Markdown or a license file. Any other change, such as a script,
-turns auto-merge off and waits for a person to review the compare links.
+The pull request merges automatically once `CI Check` passes only when no
+mirrored file changed and just the recorded upstream commit moved. Any changed
+file, such as a skill text or a script, turns auto-merge off, sets the label
+`ready-for-agent` and waits for a person to review the compare links.
 
 `CI Check` runs `scripts/skills.py check --upstream`. It fails when:
 
