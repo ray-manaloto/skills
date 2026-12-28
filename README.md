@@ -91,8 +91,8 @@ Per-plugin tracking modes live in [`catalog-sources.toml`](catalog-sources.toml)
 [`catalog-bump.yml`](.github/workflows/catalog-bump.yml) runs hourly using
 [`scripts/catalog_bump.py`](scripts/catalog_bump.py) (with a fail-closed diff
 guard and anti-downgrade check). The guard also stops every changed text,
-because it cannot judge what a text tells an agent to do. Only the counters in
-`.github/traffic/` pass. If nothing else stops a bump, an
+because it cannot judge what a text tells an agent to do. Only files in
+`.github/traffic/` pass, as long as they gain no new word. If nothing else stops a bump, an
 [AI reader](#the-ai-reader) can lift that. Bumps that pass the guard share the pull request on
 `catalog/auto`, which merges by itself. Every other plugin gets its own pull
 request on `catalog/review-<plugin>` with the label `ready-for-agent`

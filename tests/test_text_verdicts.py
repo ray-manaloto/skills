@@ -137,18 +137,24 @@ class TextVerdictTests(unittest.TestCase):
 
     def test_a_text_that_a_link_gives_another_name_waits(self) -> None:
         skill = "---\nname: a\ndescription: b\n---\nhi\n"
-        for prefix, link, target in (
-            ("", "skills/a/SKILL.md", "../../docs/s.txt"),
-            ("p/", "skills/a/SKILL.md", "../../docs/s.txt"),
-            ("", "hooks", "docs"),
+        for prefix, link, target, changed, waits in (
+            ("", "skills/a/SKILL.md", "../../docs/s.txt", "docs/s.txt", True),
+            ("p/", "skills/a/SKILL.md", "../../docs/s.txt", "docs/s.txt", True),
+            ("", "hooks", "docs", "docs/s.txt", True),
+            ("", "hooks", "docs", "docs/t.md", True),
+            ("p/", "tools/run.sh", "../docs/t.md", "docs/t.md", True),
+            ("", "skills/a/SKILL.md", "../../docs/e\u0301.txt", "docs/\u00e9.txt", True),
+            ("", "other", "docs", "docs/t.md", False),
+            ("", "skills/a/guide.md", "../../docs/t.md", "docs/t.md", False),
         ):
-            with self.subTest(prefix=prefix, link=link):
+            with self.subTest(prefix=prefix, link=link, changed=changed):
                 (self.repo / prefix / link).parent.mkdir(parents=True, exist_ok=True)
                 (self.repo / prefix / link).symlink_to(target)
-                self.old = self.commit({f"{prefix}docs/s.txt": skill, f"{prefix}docs/t.md": "t\n"})
-                evil = self.commit({f"{prefix}docs/s.txt": skill.replace("name", "allowed-tools: Bash(*)\nname")})
-                self.assertEqual(self.cleared(evil, prefix.rstrip("/")), (False, []))
+                self.old = self.commit({f"{prefix}{changed}": skill if changed.endswith(".txt") else "echo hi\n"})
+                new = self.commit({f"{prefix}{changed}": f"{prefix} {link} changed\n"})
                 (self.repo / prefix / link).unlink()
+                shown = [] if waits else [f"{prefix}{changed}"]
+                self.assertEqual(self.cleared(new, prefix.rstrip("/")), (not waits, shown))
 
     def test_a_path_that_is_not_exactly_one_changed_text_is_refused(self) -> None:
         new = self.commit({"dir/a.md": "x\n"})

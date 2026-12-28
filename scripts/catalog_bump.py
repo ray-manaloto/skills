@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import unicodedata
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -165,9 +166,11 @@ BLOCKED_DATA_FILENAMES = SENSITIVE_FILENAMES | frozenset(
 # symlink leads there (see _repository_only_dirs_in_use).
 REPOSITORY_ONLY_FILES = {
     ".changeset/": (".md",),
-    ".github/traffic/": (".json", ".png", ".svg"),
+    ".github/traffic/": (".json", ".svg"),
     ".out-of-scope/": (".md",),
 }
+# Everything but digits, whitespace and ASCII signs.
+COUNTER_WORD_RE = re.compile(r"[^0-9\s!-/:-@\[-`{-~]+")
 # Nothing here judges what a text tells an agent to do, so changed text waits.
 UNREAD_TEXT_REASON = "text that an agent can load changed and nobody has read it"
 
@@ -1778,7 +1781,8 @@ def evaluate_diff_entries(
             and _is_repository_only(rel_path)
             and _is_inert_repository_file(repo_dir, old_sha, new_sha, entry)
         ):
-            (unread if rel_path.lower().endswith(".md") else counters).append(entry.path)
+            is_text = rel_path.lower().endswith(".md") or _gains_words(repo_dir, old_sha, new_sha, entry)
+            (unread if is_text else counters).append(entry.path)
             continue
 
         is_exec_new = entry.new_mode == "100755"
@@ -1881,31 +1885,49 @@ def evaluate_diff_entries(
         reasons.extend(entry_reasons)
     if unread:
         # A changed text can point to a counter file, so whoever reads the text needs to see that too.
-        pictures = [path for path in counters if path.lower().endswith(".png")]
-        reasons.extend(f"picture changed together with a text: {path}" for path in pictures)
-        unread.extend(path for path in counters if path not in pictures)
+        unread.extend(counters)
         reasons.extend(_renamed_by_symlink(repo_dir, new_sha, unread))
     return [*reasons, *(UnreadText.of(path) for path in unread)]
 
 
-def _renamed_by_symlink(repo_dir: Path, commit: str, paths: list[str]) -> list[str]:
-    """Return reasons for changed files that a symlink can load under another name, such as SKILL.md.
+def _gains_words(repo_dir: Path, old_sha: str, new_sha: str, entry: DiffEntry) -> bool:
+    """Return True unless only digits, ASCII signs and words that were there before changed in a counter file."""
+    if entry.status == "D":
+        return False
+    try:
+        old = "" if entry.status == "A" else _read_git_blob(repo_dir, old_sha, entry.path).decode("utf-8")
+        new = _read_git_blob(repo_dir, new_sha, entry.path).decode("utf-8")
+    except ValueError:
+        return True
+    return not set(COUNTER_WORD_RE.findall(new)) <= set(COUNTER_WORD_RE.findall(old))
 
-    The checks for tools, hooks and shell syntax go by a file's own name. Markdown always gets them.
+
+def _renamed_by_symlink(repo_dir: Path, commit: str, paths: list[str]) -> list[str]:
+    """Return reasons for changed files that a symlink can turn into a script, a hook or a skill.
+
+    The checks go by a file's own name. A link is harmless only from Markdown to
+    Markdown, which always gets the checks for tools, hooks and shell syntax.
     """
-    others = [path for path in paths if not path.lower().endswith(".md")]
-    if not others:
-        return []
-    targets = set()
+
+    def same(path: str) -> str:  # macOS disks ignore case and the way accents are written
+        return unicodedata.normalize("NFC", path).lower()
+
+    links = []
     for mode, _obj_type, link in _parse_ls_tree_z(git("ls-tree", "-r", "-z", commit, cwd=repo_dir, text=False).stdout):
         if mode == "120000":
             target = _read_git_blob(repo_dir, commit, link).decode("utf-8", "surrogateescape")
-            targets.add(posixpath.normpath(posixpath.join(posixpath.dirname(link), target)).lower())
-    return [
-        f"text that a symlink leads to: {path}"
-        for path in others
-        if any(t == "." or _is_within_subpath(path.lower(), t) for t in targets)
-    ]
+            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(link), target))
+            links.append((same(link), "" if resolved == "." else same(resolved)))
+    reasons = []
+    for path in paths:
+        for link, target in links:
+            if not _is_within_subpath(same(path), target):
+                continue
+            shown = posixpath.join(link, same(path)[len(target) :].lstrip("/")).rstrip("/")
+            if not (path.lower().endswith(".md") and shown.endswith(".md")) or set(shown.split("/")) & SENSITIVE_DIRS:
+                reasons.append(f"changed file that a symlink leads to: {path}")
+                break
+    return reasons
 
 
 def inspect_plugin_diff(

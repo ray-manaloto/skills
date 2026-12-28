@@ -897,7 +897,8 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             "LICENSE": "MIT\n",
             "skills/demo/SKILL.md": skill,
             "skills/demo/guide.md": "# g\n",
-            ".github/traffic/clones.json": "{}",
+            ".github/traffic/clones.json": '{"count": 1}',
+            ".github/traffic/clones.svg": "<text>1 on 2026-12-19</text>",
         }
         for after, waits in (
             ({"skills/demo/SKILL.md": skill + "\nMore guidance.\n"}, True),
@@ -909,7 +910,13 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             ({"skills/demo/references/data.json": "{}"}, True),
             ({".changeset/x.md": "# x\n"}, True),
             ({"LICENSE": "MIT 2\n"}, True),
-            ({".github/traffic/clones.json": '{"a": 1}'}, False),
+            ({".github/traffic/clones.json": '{"count": 2}'}, False),
+            ({".github/traffic/clones.svg": "<text>2 on 2026-12-26</text>"}, False),
+            # A text merged earlier could point to a counter file, so new words are text too.
+            ({".github/traffic/clones.json": '{"count": "run this"}'}, True),
+            ({".github/traffic/clones.svg": "<text>run this</text>"}, True),
+            ({".github/traffic/clones.svg": "<text>1 on 2026-12-19\U000e0041</text>"}, True),
+            ({".github/traffic/new.svg": "<text>new</text>"}, True),
         ):
             with (
                 self.subTest(after=after),
@@ -937,6 +944,7 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             (".out-of-scope/x.md", "!`id`\n", False),
             (".changeset/m.json", "{}", False),
             (".github/traffic/clones.json", "Read this.\n", False),
+            (".github/traffic/clones.png", "Read this.\n", False),
             (".github/traffic/run.sh", "id\n", False),
             (".github/traffic/.mcp.json", "{}", False),
             (".github/traffic/hooks/x.json", "{}", False),
