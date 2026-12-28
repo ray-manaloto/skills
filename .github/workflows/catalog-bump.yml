@@ -11,9 +11,116 @@ defaults:
   run:
     shell: bash
 jobs:
+  # Three jobs, so that the AI reader never shares a job with the token that
+  # merges. Whatever goes wrong in the first two, `bump` then finds no verdict,
+  # and a changed text waits for a person.
+  collect:
+    name: Collect changed texts
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # for checkout and release lookups
+    outputs:
+      found: ${{ steps.texts.outputs.found }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Write one request per plugin that only waits for a reader
+        id: texts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir "${RUNNER_TEMP}/texts"
+          # `bump` reports a broken plugin; here it only means no request.
+          for package in catalog catalog-live; do
+            python3 scripts/catalog_bump.py update --dry-run --skip-apm-crosscheck \
+              --apm-file "${package}/apm.yml" --sources-file "${package}-sources.toml" \
+              --texts-dir "${RUNNER_TEMP}/texts" || true
+          done
+          if compgen -G "${RUNNER_TEMP}/texts/*.json" >/dev/null; then
+            echo "found=true" >> "${GITHUB_OUTPUT}"
+          fi
+      - name: Hand over the requests
+        if: ${{ steps.texts.outputs.found == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: texts
+          path: ${{ runner.temp }}/texts/
+          retention-days: 7
+
+  read:
+    name: Read changed texts
+    needs: collect
+    if: ${{ needs.collect.outputs.found == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read # for checkout
+      id-token: write # signs in to the Claude API without a stored key
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install uv
+        uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          version: 2026.12.20
+          install_args: uv
+          cache: false # Job can sign in to the API; do not restore cached tools.
+      - name: Fetch the requests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: texts
+          path: ${{ runner.temp }}/texts
+      # The same change is read once, not every hour.
+      - name: Restore earlier verdicts
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: verdicts
+          key: text-verdicts-${{ github.run_id }}
+          restore-keys: text-verdicts-
+      - name: Read the texts
+        id: read
+        env:
+          # IDs, not secrets. Without them every changed text waits.
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+        run: |
+          if [[ -n "${ANTHROPIC_FEDERATION_RULE_ID}" ]]; then
+            export ANTHROPIC_IDENTITY_TOKEN_FILE="${RUNNER_TEMP}/identity-token"
+            (umask 077 && curl --fail --silent --show-error \
+              -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://api.anthropic.com" \
+              | jq -r .value > "${ANTHROPIC_IDENTITY_TOKEN_FILE}")
+          fi
+          # Below the job's limit, so that finished verdicts are kept and handed over.
+          timeout 14m mise exec -- uv run --locked --script scripts/read_texts.py \
+            "${RUNNER_TEMP}/texts" verdicts || echo "::warning::The reader did not finish; what it did not read waits."
+      - name: Keep the verdicts for the next run
+        if: ${{ steps.read.outputs.new == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: verdicts
+          key: text-verdicts-${{ github.run_id }}
+      - name: Hand over the verdicts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verdicts
+          path: verdicts/
+          if-no-files-found: ignore
+          retention-days: 7
+
   bump:
     name: Bump catalog
-    if: ${{ github.ref == 'refs/heads/main' }}
+    needs: [collect, read]
+    # Also after a failed or skipped reader: the changed texts then wait.
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
@@ -44,6 +151,14 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
+      - name: Fetch the verdicts of the AI reader
+        if: ${{ needs.read.result == 'success' }}
+        continue-on-error: true # Without verdicts, every changed text waits.
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verdicts
+          path: ${{ runner.temp }}/verdicts
+
       - name: Resolve upstream plugin pins and inspect diffs
         id: resolve
         env:
@@ -53,7 +168,8 @@ jobs:
           for package in catalog catalog-live; do
             python3 scripts/catalog_bump.py update --dry-run \
               --apm-file "${package}/apm.yml" --sources-file "${package}-sources.toml" \
-              --groups-dir "${RUNNER_TEMP}/groups/${package}" ||
+              --groups-dir "${RUNNER_TEMP}/groups/${package}" \
+              --verdicts-dir "${RUNNER_TEMP}/verdicts" ||
               echo "failed=true" >> "${GITHUB_OUTPUT}"
           done
 

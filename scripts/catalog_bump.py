@@ -30,10 +30,13 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import unicodedata
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+
+import text_verdicts
 
 ROOT = Path(__file__).resolve().parent.parent
 APM_FILE = ROOT / "catalog" / "apm.yml"
@@ -165,11 +168,30 @@ BLOCKED_DATA_FILENAMES = SENSITIVE_FILENAMES | frozenset(
 # symlink leads there (see _repository_only_dirs_in_use).
 REPOSITORY_ONLY_FILES = {
     ".changeset/": (".md",),
-    ".github/traffic/": (".json", ".png", ".svg"),
+    ".github/traffic/": (".json", ".svg"),
     ".out-of-scope/": (".md",),
 }
+# Everything but digits, whitespace and ASCII signs.
+COUNTER_WORD_RE = re.compile(r"[^0-9\s!-/:-@\[-`{-~]+")
 # Nothing here judges what a text tells an agent to do, so changed text waits.
 UNREAD_TEXT_REASON = "text that an agent can load changed and nobody has read it"
+
+
+class UnreadText(str):
+    """The one reason that the AI reader may lift.
+
+    The type decides, never the words: upstream chooses the file names in them.
+    """
+
+    path: str
+
+    @classmethod
+    def of(cls, path: str) -> UnreadText:
+        reason = cls(f"{UNREAD_TEXT_REASON}: {path}")
+        reason.path = path
+        return reason
+
+
 REPOSITORY_ONLY_ROOTS = frozenset(d.split("/")[0] for d in REPOSITORY_ONLY_FILES)
 REPOSITORY_ONLY_ROOT_RE = re.compile(
     "(?:" + "|".join(re.escape(r) for r in sorted(REPOSITORY_ONLY_ROOTS)) + r")(?![\w.-])"
@@ -241,6 +263,7 @@ class BumpOutcome:
     status: str  # "unchanged", "bumped", "ahead-of-tag", "ahead-of-branch", "broken-subpath"
     blocked_reasons: tuple[str, ...] = ()
     error: str | None = None
+    cleared_by_reader: bool = False
 
 
 def git(
@@ -1731,6 +1754,7 @@ def evaluate_diff_entries(
     """
     reasons: list[str] = []
     unread: list[str] = []
+    counters: list[str] = []
     prefix = f"{subpath}/" if subpath else ""
     ext_targets = external_targets or set()
     ref_paths = manifest_ref_paths or set()
@@ -1780,8 +1804,8 @@ def evaluate_diff_entries(
             and _is_repository_only(rel_path)
             and _is_inert_repository_file(repo_dir, old_sha, new_sha, entry)
         ):
-            if rel_path.lower().endswith(".md"):
-                unread.append(entry.path)
+            is_text = rel_path.lower().endswith(".md") or _gains_words(repo_dir, old_sha, new_sha, entry)
+            (unread if is_text else counters).append(entry.path)
             continue
 
         is_exec_new = entry.new_mode == "100755"
@@ -1882,7 +1906,54 @@ def evaluate_diff_entries(
                 )
 
         reasons.extend(entry_reasons)
-    return [*reasons, *(f"{UNREAD_TEXT_REASON}: {path}" for path in unread)]
+    if unread:
+        # A changed text can point to a counter file, so whoever reads the text needs to see that too.
+        unread.extend(counters)
+        reasons.extend(_renamed_by_symlink(repo_dir, new_sha, unread))
+    return [*reasons, *(UnreadText.of(path) for path in unread)]
+
+
+def _gains_words(repo_dir: Path, old_sha: str, new_sha: str, entry: DiffEntry) -> bool:
+    """Return True unless only digits, ASCII signs and words that were there before changed in a counter file."""
+    if entry.status == "D":
+        return False
+    try:
+        old = "" if entry.status == "A" else _read_git_blob(repo_dir, old_sha, entry.path).decode("utf-8")
+        new = _read_git_blob(repo_dir, new_sha, entry.path).decode("utf-8")
+    except ValueError:
+        return True
+    return not set(COUNTER_WORD_RE.findall(new)) <= set(COUNTER_WORD_RE.findall(old))
+
+
+def _renamed_by_symlink(repo_dir: Path, commit: str, paths: list[str]) -> list[str]:
+    """Return reasons for changed files that a symlink can turn into a script, a hook or a skill.
+
+    The checks go by a file's own name. A link is harmless only from Markdown to
+    Markdown, which always gets the checks for tools, hooks and shell syntax.
+    """
+
+    def same(path: str) -> str:  # macOS disks ignore case and the way accents are written
+        return unicodedata.normalize("NFC", path).lower()
+
+    links = []
+    for mode, _obj_type, link in _parse_ls_tree_z(git("ls-tree", "-r", "-z", commit, cwd=repo_dir, text=False).stdout):
+        if mode == "120000":
+            target = _read_git_blob(repo_dir, commit, link).decode("utf-8", "surrogateescape")
+            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(link), target))
+            links.append((same(link), "" if resolved == "." else same(resolved)))
+    if any(_is_within_subpath(target, link) for _link, target in links for link, _target in links):
+        # Where a chain of links ends is not worked out.
+        return [f"a symlink leads to another one, so how this file is loaded was not checked: {path}" for path in paths]
+    reasons = []
+    for path in paths:
+        for link, target in links:
+            if not _is_within_subpath(same(path), target):
+                continue
+            shown = posixpath.join(link, same(path)[len(target) :].lstrip("/")).rstrip("/")
+            if not (path.lower().endswith(".md") and shown.endswith(".md")) or set(shown.split("/")) & SENSITIVE_DIRS:
+                reasons.append(f"changed file that a symlink leads to: {path}")
+                break
+    return reasons
 
 
 def inspect_plugin_diff(
@@ -2198,6 +2269,8 @@ def format_summary(
                 f"- **{s.name}** (`{s.repo}`, {tag_info}): "
                 f"[`{outcome.old_sha[:7]}...{outcome.new_sha[:7]}`]({compare})"
             )
+            if outcome.cleared_by_reader:
+                lines.append("  - Texts changed. The AI reader read them and found nothing.")
             if outcome.blocked_reasons:
                 lines.append("  - **Auto-merge blocked:**")
                 shown = outcome.blocked_reasons[:MAX_REASONS_PER_PLUGIN]
@@ -2221,7 +2294,7 @@ def format_summary(
     elif bumped and auto_merge:
         lines += [
             "",
-            "All changed paths passed the fail-closed diff guard; auto-merge allowed.",
+            "All changes passed the fail-closed diff guard; auto-merge allowed.",
         ]
 
     if apm_crosscheck is not None:
@@ -2355,6 +2428,35 @@ def validate_local_catalog_deps(apm_file: Path, apm_text: str) -> None:
             raise CatalogError(f"local catalog dependency must not be a symlink: {raw_path!r}")
 
 
+def consult_reader(
+    source: PluginSource,
+    repo_dir: Path,
+    old_sha: str,
+    new_sha: str,
+    blocked: list[str],
+    texts_dir: Path | None,
+    verdicts_dir: Path | None,
+) -> list[str]:
+    """Return the reasons that still block after the AI reader, which may only lift "unread text".
+
+    A bump with any other reason waits for a person anyway, so the reader never sees it.
+    """
+    unread = [r.path for r in blocked if isinstance(r, UnreadText)]
+    if not unread or len(unread) != len(blocked) or not (texts_dir or verdicts_dir):
+        return blocked
+    try:
+        request = text_verdicts.build_request(source.name, source.repo, repo_dir, old_sha, new_sha, unread)
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return ["AI reader: no verdict, the change cannot be shown to it", *blocked]
+    if texts_dir:
+        texts_dir.mkdir(parents=True, exist_ok=True)
+        (texts_dir / f"{source.name}.json").write_text(json.dumps(request), encoding="utf-8")
+    if verdicts_dir:
+        cleared, reasons = text_verdicts.apply_verdict(request, verdicts_dir)
+        return [] if cleared else [*reasons, *blocked]
+    return blocked
+
+
 def cmd_check(apm_file: Path, sources_file: Path) -> None:
     sources = load_catalog_sources(sources_file)
     apm_text = apm_file.read_text(encoding="utf-8")
@@ -2416,6 +2518,8 @@ def cmd_update(
     skip_apm_crosscheck: bool,
     base_sources_file: Path | None = None,
     groups_dir: Path | None = None,
+    texts_dir: Path | None = None,
+    verdicts_dir: Path | None = None,
 ) -> int:
     sources = load_catalog_sources(sources_file)
     old_names: set[str] | None = None
@@ -2518,6 +2622,10 @@ def cmd_update(
                     *extra_blocks,
                     *inspect_plugin_diff(repo_dir, entry.ref, resolved_sha, source.path),
                 ]
+                unread = bool(blocked)
+                blocked = consult_reader(
+                    source, repo_dir, entry.ref, resolved_sha, blocked, texts_dir, verdicts_dir
+                )
             except (CatalogError, subprocess.CalledProcessError, OSError, ValueError) as exc:
                 any_error = True
                 any_blocked = True
@@ -2546,6 +2654,7 @@ def cmd_update(
                     resolved_ref=ref_label,
                     status="bumped",
                     blocked_reasons=tuple(blocked),
+                    cleared_by_reader=unread and not blocked,
                 )
             )
 
@@ -2632,6 +2741,12 @@ def main() -> int:
         type=Path,
         help="write one directory per pull request here: auto, and review-<plugin> per plugin",
     )
+    update.add_argument(
+        "--texts-dir", type=Path, help="write a request for the AI reader here per plugin that only has unread text"
+    )
+    update.add_argument(
+        "--verdicts-dir", type=Path, help="lift \"unread text\" where a verdict of the AI reader here allows it"
+    )
     update.add_argument("--skip-apm-crosscheck", action="store_true")
 
     args = parser.parse_args()
@@ -2652,6 +2767,8 @@ def main() -> int:
             skip_apm_crosscheck=args.skip_apm_crosscheck,
             base_sources_file=args.base_sources,
             groups_dir=args.groups_dir,
+            texts_dir=args.texts_dir,
+            verdicts_dir=args.verdicts_dir,
         )
     except (CatalogError, subprocess.CalledProcessError) as exc:
         detail = getattr(exc, "stderr", None)
