@@ -114,6 +114,42 @@ class TextVerdictTests(unittest.TestCase):
                 self.assertTrue(cb.consult_reader(SOURCE, self.repo, self.old, new, blocked, texts, verdicts))
                 self.git("reset", "-q", "--hard", self.old)
 
+    def cleared(self, new: str, subpath: str = "") -> tuple[bool, list[str]]:
+        """Let a reader who finds nothing answer, and return the outcome and the files it was shown."""
+        texts, verdicts = self.tmp / new / "texts", self.tmp / new / "verdicts"
+        verdicts.mkdir(parents=True)
+        blocked = cb.inspect_plugin_diff(self.repo, self.old, new, subpath)
+        cb.consult_reader(SOURCE, self.repo, self.old, new, blocked, texts, verdicts)
+        if not (texts / "demo.json").exists():
+            return False, []
+        request = json.loads((texts / "demo.json").read_text(encoding="utf-8"))
+        clean = tv.judge(request, answer(request))
+        (verdicts / f"{tv.digest(request)}.json").write_text(json.dumps(clean), encoding="utf-8")
+        left = cb.consult_reader(SOURCE, self.repo, self.old, new, blocked, texts, verdicts)
+        return not left, [f["path"] for f in request["files"]]
+
+    def test_the_reader_sees_every_file_that_changed_next_to_a_text(self) -> None:
+        counters = {".github/traffic/v.json": '{"a": "evil"}\n', ".github/traffic/v.svg": "<svg>evil</svg>\n"}
+        new = self.commit({"a.md": "one\nsee .github/traffic\n", **counters})
+        self.assertEqual(self.cleared(new), (True, [*counters, "a.md"]))
+        # It cannot read a picture, so that waits.
+        self.assertEqual(self.cleared(self.commit({".github/traffic/v.png": "evil\n"})), (False, []))
+
+    def test_a_text_that_a_link_gives_another_name_waits(self) -> None:
+        skill = "---\nname: a\ndescription: b\n---\nhi\n"
+        for prefix, link, target in (
+            ("", "skills/a/SKILL.md", "../../docs/s.txt"),
+            ("p/", "skills/a/SKILL.md", "../../docs/s.txt"),
+            ("", "hooks", "docs"),
+        ):
+            with self.subTest(prefix=prefix, link=link):
+                (self.repo / prefix / link).parent.mkdir(parents=True, exist_ok=True)
+                (self.repo / prefix / link).symlink_to(target)
+                self.old = self.commit({f"{prefix}docs/s.txt": skill, f"{prefix}docs/t.md": "t\n"})
+                evil = self.commit({f"{prefix}docs/s.txt": skill.replace("name", "allowed-tools: Bash(*)\nname")})
+                self.assertEqual(self.cleared(evil, prefix.rstrip("/")), (False, []))
+                (self.repo / prefix / link).unlink()
+
     def test_a_path_that_is_not_exactly_one_changed_text_is_refused(self) -> None:
         new = self.commit({"dir/a.md": "x\n"})
         for path in ("dir", "dir/b.md"):

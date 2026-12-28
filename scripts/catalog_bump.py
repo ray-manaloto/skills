@@ -1728,6 +1728,7 @@ def evaluate_diff_entries(
     """
     reasons: list[str] = []
     unread: list[str] = []
+    counters: list[str] = []
     prefix = f"{subpath}/" if subpath else ""
     ext_targets = external_targets or set()
     ref_paths = manifest_ref_paths or set()
@@ -1777,8 +1778,7 @@ def evaluate_diff_entries(
             and _is_repository_only(rel_path)
             and _is_inert_repository_file(repo_dir, old_sha, new_sha, entry)
         ):
-            if rel_path.lower().endswith(".md"):
-                unread.append(entry.path)
+            (unread if rel_path.lower().endswith(".md") else counters).append(entry.path)
             continue
 
         is_exec_new = entry.new_mode == "100755"
@@ -1879,7 +1879,33 @@ def evaluate_diff_entries(
                 )
 
         reasons.extend(entry_reasons)
+    if unread:
+        # A changed text can point to a counter file, so whoever reads the text needs to see that too.
+        pictures = [path for path in counters if path.lower().endswith(".png")]
+        reasons.extend(f"picture changed together with a text: {path}" for path in pictures)
+        unread.extend(path for path in counters if path not in pictures)
+        reasons.extend(_renamed_by_symlink(repo_dir, new_sha, unread))
     return [*reasons, *(UnreadText.of(path) for path in unread)]
+
+
+def _renamed_by_symlink(repo_dir: Path, commit: str, paths: list[str]) -> list[str]:
+    """Return reasons for changed files that a symlink can load under another name, such as SKILL.md.
+
+    The checks for tools, hooks and shell syntax go by a file's own name. Markdown always gets them.
+    """
+    others = [path for path in paths if not path.lower().endswith(".md")]
+    if not others:
+        return []
+    targets = set()
+    for mode, _obj_type, link in _parse_ls_tree_z(git("ls-tree", "-r", "-z", commit, cwd=repo_dir, text=False).stdout):
+        if mode == "120000":
+            target = _read_git_blob(repo_dir, commit, link).decode("utf-8", "surrogateescape")
+            targets.add(posixpath.normpath(posixpath.join(posixpath.dirname(link), target)).lower())
+    return [
+        f"text that a symlink leads to: {path}"
+        for path in others
+        if any(t == "." or _is_within_subpath(path.lower(), t) for t in targets)
+    ]
 
 
 def inspect_plugin_diff(

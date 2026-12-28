@@ -92,7 +92,7 @@ def main() -> int:
         else:
             client = client or anthropic.Anthropic(timeout=300.0, max_retries=2)
             verdict = ask(client, request)
-        # A request that got no answer costs nothing and is tried again without a limit.
+        # Without an answer, the next run tries again: an outage must not hold a change back for good.
         answered = verdict.pop("answered", False)
         verdict["attempts"] = before["attempts"] + answered
         target.write_text(json.dumps(verdict, indent=2) + "\n", encoding="utf-8")
