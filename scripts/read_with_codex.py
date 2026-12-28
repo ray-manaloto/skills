@@ -27,7 +27,7 @@ MODEL = "gpt-6.2-sol"
 EFFORT = "medium"
 TIMEOUT_S = 900
 MAX_ATTEMPTS = 3
-# GitHub takes 65,535 characters of client_payload. What does not fit goes with the next event.
+# GitHub takes 65,535 characters of client_payload. What does not fit goes with a later event.
 MAX_PAYLOAD_BYTES = 60_000
 # Everything that could act or bring in text of its own. Without the code mode host, tool calls fail.
 OFF = (
@@ -101,6 +101,8 @@ def ask(request: dict) -> object:
     verdict = tv.judge(request, answer)
     if not verdict["read"]:
         raise Unusable(verdict["reasons"][0].rpartition("no verdict, ")[2])
+    if size(answer) > MAX_PAYLOAD_BYTES - 1000:
+        raise Unusable("its answer is too long to be sent")
     return answer
 
 
@@ -121,39 +123,41 @@ def read(name: str, request: dict, answers_dir: Path) -> dict:
         return stored
     attempts = int(stored.get("attempts", 0))
     if problem := tv.unreadable(request):
-        stored = {"problem": problem}
+        stored = {**stored, "problem": problem}
     elif attempts < MAX_ATTEMPTS:
         try:
             stored = {"answer": ask(request)}
         except Unusable as exc:
-            stored = {"problem": f"Codex: {exc}", "attempts": attempts + 1}
+            stored = {**stored, "problem": f"Codex: {exc}", "attempts": attempts + 1}
         except Unavailable as exc:
-            stored = {"problem": f"Codex: {exc}", "attempts": attempts}
+            stored = {**stored, "problem": f"Codex: {exc}", "attempts": attempts}
         target.write_text(json.dumps(stored), encoding="utf-8")
     print(f"{name}: {stored.get('problem', 'read')}")
     return stored
 
 
-def pack(results: dict[str, dict[str, dict]]) -> dict:
-    """Put the answers of as many whole plugins as fit into one payload, the smallest first."""
+def size(value: object) -> int:
+    return len(json.dumps(value).encode())
+
+
+def pack(results: dict[str, dict]) -> tuple[dict, list[str]]:
+    """Put as many answers as fit into one payload. Return it and the digests of the answers in it.
+
+    Those that were sent least often go first, so every answer gets its turn.
+    GitHub keeps each verdict, so the parts of one plugin can arrive in different hours.
+    """
     payload: dict = {"by": f"Codex, {MODEL}", "answers": {}, "problems": {}}
-
-    def size(value: object) -> int:
-        return len(json.dumps(value).encode())
-
-    for name, parts in sorted(results.items(), key=lambda item: size(item[1])):
-        answers = {digest: part["answer"] for digest, part in parts.items() if "answer" in part}
-        problems = {digest: part["problem"] for digest, part in parts.items() if "problem" in part}
-        grown = {
-            **payload,
-            "answers": {**payload["answers"], **answers},
-            "problems": {**payload["problems"], **problems},
-        }
+    sent = []
+    for digest, result in sorted(results.items(), key=lambda item: (item[1].get("sent", 0), size(item[1]), item[0])):
+        kind, value = ("answers", result["answer"]) if "answer" in result else ("problems", result["problem"])
+        grown = {**payload, kind: {**payload[kind], digest: value}}
         if size(grown) > MAX_PAYLOAD_BYTES:
-            print(f"{name}: its answers do not fit into this event")
             continue
         payload = grown
-    return payload
+        sent.append(digest)
+    if left := len(results) - len(sent):
+        print(f"{left} answers do not fit into this event and go with a later one")
+    return payload, sent
 
 
 def main() -> int:
@@ -163,16 +167,18 @@ def main() -> int:
     state = Path(sys.argv[1])
     answers_dir = state / "answers"
     answers_dir.mkdir(parents=True, exist_ok=True)
-    results: dict[str, dict[str, dict]] = {}
+    results: dict[str, dict] = {}
     with tempfile.TemporaryDirectory(prefix="read-with-codex-") as tmp:
         requests_dir = Path(tmp)
         collect(requests_dir)
         for path in sorted(requests_dir.glob("*.json")):
             request = json.loads(path.read_text(encoding="utf-8"))
-            result = read(path.stem, request, answers_dir)
-            results.setdefault(request["plugin"], {})[tv.digest(request)] = result
-    payload = pack(results)
+            results[tv.digest(request)] = read(path.stem, request, answers_dir)
+    payload, sent = pack(results)
     (state / "payload.json").write_text(json.dumps(payload), encoding="utf-8")
+    for digest in sent:
+        stored = {**results[digest], "sent": results[digest].get("sent", 0) + 1}
+        (answers_dir / f"{digest}.json").write_text(json.dumps(stored), encoding="utf-8")
     print(f"ok: {len(payload['answers'])} answers, {len(payload['problems'])} problems")
     return 0
 

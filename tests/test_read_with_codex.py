@@ -78,11 +78,23 @@ class ReadWithCodexTests(unittest.TestCase):
                 result, run = self.read(stdout, code)
                 self.assertEqual((run.call_count, "answer" in result), (1, False))
 
-    def test_only_whole_plugins_go_into_the_payload(self) -> None:
-        big = {"answer": "x" * (rc.MAX_PAYLOAD_BYTES // 2)}
-        with contextlib.redirect_stdout(io.StringIO()):
-            payload = rc.pack({"big": {"1": big, "2": big}, "a": {"3": {"answer": "y"}, "4": {"problem": "z"}}})
-        self.assertEqual((payload["answers"], payload["problems"]), ({"3": "y"}, {"4": "z"}))
+    def test_every_answer_gets_its_turn_when_not_all_of_them_fit(self) -> None:
+        big = {"answer": "x" * (rc.MAX_PAYLOAD_BYTES * 2 // 3)}
+        results = {"1": dict(big), "2": dict(big), "3": dict(big), "4": {"problem": "z"}}
+        seen = []
+        for _hour in range(3):
+            with contextlib.redirect_stdout(io.StringIO()):
+                payload, sent = rc.pack(results)
+            self.assertLessEqual(len(json.dumps(payload)), rc.MAX_PAYLOAD_BYTES)
+            self.assertEqual(payload["problems"], {"4": "z"})
+            for digest in sent:
+                results[digest]["sent"] = results[digest].get("sent", 0) + 1
+            seen += payload["answers"]
+        self.assertEqual(sorted(seen), ["1", "2", "3"])
+
+    def test_an_answer_that_is_too_long_to_be_sent_does_not_count(self) -> None:
+        result, _run = self.read(events({"files": [{**CLEAN["files"][0], "change": "x" * rc.MAX_PAYLOAD_BYTES}]}))
+        self.assertIn("too long to be sent", result["problem"])
 
 
 if __name__ == "__main__":

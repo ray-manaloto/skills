@@ -906,6 +906,7 @@ def _load_yaml_no_dupes(text: str, path: str) -> object | None:
 
 
 MAX_REASONS_PER_PLUGIN = 50
+MAX_REASON_CHARS = 500
 MAX_SUMMARY_CHARS = 50_000
 
 
@@ -1940,9 +1941,13 @@ def evaluate_diff_entries(
     if unread:
         # A changed text can point to a counter file, so whoever reads the text needs to see that too.
         unread.extend(counters)
-        reasons.extend(_renamed_by_symlink(repo_dir, new_sha, unread))
+    linked: list[str] = []
+    if unread or reasons:
+        ordinary = [e.path for e in entries if not {e.old_mode, e.new_mode} & SPECIAL_GIT_MODES and e.status != "D"]
+        linked = _names_through_symlinks(repo_dir, new_sha, ordinary)
     return [
         *hidden,
+        *linked,
         *(ReaderMayLift(reason) for reason in reasons),
         *(UnreadText(f"{UNREAD_TEXT_REASON}: {path}") for path in unread),
     ]
@@ -1960,7 +1965,7 @@ def _gains_words(repo_dir: Path, old_sha: str, new_sha: str, entry: DiffEntry) -
     return not set(COUNTER_WORD_RE.findall(new)) <= set(COUNTER_WORD_RE.findall(old))
 
 
-def _renamed_by_symlink(repo_dir: Path, commit: str, paths: list[str]) -> list[str]:
+def _names_through_symlinks(repo_dir: Path, commit: str, paths: list[str]) -> list[str]:
     """Return reasons for changed files that a symlink can turn into a script, a hook or a skill.
 
     The checks go by a file's own name. A link is harmless only from Markdown to
@@ -1977,17 +1982,16 @@ def _renamed_by_symlink(repo_dir: Path, commit: str, paths: list[str]) -> list[s
             resolved = posixpath.normpath(posixpath.join(posixpath.dirname(link), target))
             links.append((same(link), "" if resolved == "." else same(resolved)))
     if any(_is_within_subpath(target, link) for _link, target in links for link, _target in links):
-        # Where a chain of links ends is not worked out.
+        # Where a chain of links ends is not worked out, so no reader can be told.
         return [f"a symlink leads to another one, so how this file is loaded was not checked: {path}" for path in paths]
-    reasons = []
+    reasons: list[str] = []
     for path in paths:
         for link, target in links:
             if not _is_within_subpath(same(path), target):
                 continue
             shown = posixpath.join(link, same(path)[len(target) :].lstrip("/")).rstrip("/")
             if not (path.lower().endswith(".md") and shown.endswith(".md")) or set(shown.split("/")) & SENSITIVE_DIRS:
-                reasons.append(f"changed file that a symlink leads to: {path}")
-                break
+                reasons.append(ReaderMayLift(f"a symlink leads to a changed file, so {path} is also loaded as {shown}"))
     return reasons
 
 
@@ -2051,7 +2055,8 @@ def inspect_plugin_diff(
             ),
         )
         return [*diff.unchecked, *diff_reasons]
-    except (CatalogError, subprocess.CalledProcessError, OSError, ValueError) as exc:
+    # Upstream JSON that is nested deeply enough raises RecursionError.
+    except (CatalogError, subprocess.CalledProcessError, OSError, ValueError, RecursionError) as exc:
         return [f"diff guard failed closed: {exc}"]
 
 
@@ -2284,37 +2289,41 @@ def format_summary(
     auto_merge: bool,
     apm_crosscheck: str | None,
 ) -> str:
+    def inert(text: str | None) -> str:
+        return text_verdicts.quoted(text or "", MAX_REASON_CHARS)
+
     lines = ["## Upstream catalog pin check", ""]
     for outcome in outcomes:
         s = outcome.source
+        ref = outcome.resolved_ref.replace("`", "'")
         if outcome.status == "broken-subpath":
             lines.append(
-                f"- **{s.name}** (`{s.repo}`, `{s.track}:{outcome.resolved_ref}`): "
+                f"- **{s.name}** (`{s.repo}`, `{s.track}:{ref}`): "
                 f"keeping `{outcome.old_sha[:7]}` — **broken upstream subpath** (healthy plugins still bump; auto-merge disabled for this PR): "
-                f"{outcome.error}"
+                f"{inert(outcome.error)}"
             )
         elif outcome.error:
-            lines.append(f"- **{s.name}** (`{s.repo}`): ERROR — {outcome.error}")
+            lines.append(f"- **{s.name}** (`{s.repo}`): ERROR — {inert(outcome.error)}")
         elif outcome.status == "unchanged":
             lines.append(
-                f"- **{s.name}** (`{s.repo}`, `{s.track}:{outcome.resolved_ref}`): "
+                f"- **{s.name}** (`{s.repo}`, `{s.track}:{ref}`): "
                 f"`{outcome.old_sha[:7]}` (unchanged)"
             )
         elif outcome.status == "ahead-of-tag":
             lines.append(
-                f"- **{s.name}** (`{s.repo}`, `tag:{outcome.resolved_ref}`): "
+                f"- **{s.name}** (`{s.repo}`, `tag:{ref}`): "
                 f"keeping `{outcome.old_sha[:7]}` — ahead of latest tag "
-                f"`{outcome.resolved_ref}` (`{outcome.new_sha[:7]}`); no downgrade"
+                f"`{ref}` (`{outcome.new_sha[:7]}`); no downgrade"
             )
         elif outcome.status == "ahead-of-branch":
             lines.append(
-                f"- **{s.name}** (`{s.repo}`, `branch:{outcome.resolved_ref}`): "
+                f"- **{s.name}** (`{s.repo}`, `branch:{ref}`): "
                 f"keeping `{outcome.old_sha[:7]}` — ahead of branch "
-                f"`{outcome.resolved_ref}` (`{outcome.new_sha[:7]}`); no downgrade"
+                f"`{ref}` (`{outcome.new_sha[:7]}`); no downgrade"
             )
         else:
             compare = f"https://github.com/{s.repo}/compare/{outcome.old_sha}...{outcome.new_sha}"
-            tag_info = f"`{s.track}:{outcome.resolved_ref}`"
+            tag_info = f"`{s.track}:{ref}`"
             lines.append(
                 f"- **{s.name}** (`{s.repo}`, {tag_info}): "
                 f"[`{outcome.old_sha[:7]}...{outcome.new_sha[:7]}`]({compare})"
@@ -2333,8 +2342,10 @@ def format_summary(
                 else:
                     lines.append("  - **Not cleared by the AI reader. The lead looks at it:**")
                 shown = outcome.blocked_reasons[:MAX_REASONS_PER_PLUGIN]
+                # The reader's own reasons already quote what comes from outside.
+                own = set(reading.reasons) if reading else set()
                 for reason in shown:
-                    lines.append(f"    - {reason}")
+                    lines.append(f"    - {reason if reason in own else inert(reason)}")
                 omitted = len(outcome.blocked_reasons) - len(shown)
                 if omitted > 0:
                     lines.append(
@@ -2366,7 +2377,7 @@ def format_summary(
     body = "\n".join(lines) + "\n"
     if len(body) > MAX_SUMMARY_CHARS:
         notice = "\n\n... (summary truncated to stay within GitHub PR body limits; inspect workflow logs and compare links)\n"
-        body = body[: MAX_SUMMARY_CHARS - len(notice)].rstrip() + notice
+        body = body[: MAX_SUMMARY_CHARS - len(notice)].rpartition("\n")[0].rstrip() + notice
     return body
 
 
@@ -2585,7 +2596,10 @@ def write_groups(
     `auto` holds every bump that passed the diff guard. A bump that the guard
     blocked goes into the group of its own plugin. A group without a bump keeps
     the original catalog, which tells the publisher to close a stale pull request.
+    A plugin that could not be looked up holds back nothing else. Nobody knows
+    whether its pull request is stale, so its group, or an empty `auto`, is left out.
     """
+    failed = {o.source.name for o in outcomes if o.error and o.status == "unchanged"}
 
     def write(name: str, title: str, members: list[BumpOutcome], auto: bool, note: str | None) -> None:
         group = groups_dir / name
@@ -2598,9 +2612,12 @@ def write_groups(
         (group / "summary.md").write_text(format_summary(members, auto, note), encoding="utf-8")
 
     passed = [o for o in outcomes if o.status == "bumped" and not o.blocked_reasons]
-    write("auto", "fix(catalog): bump pinned plugins", passed, bool(passed), crosscheck)
+    if passed or not failed:
+        write("auto", "fix(catalog): bump pinned plugins", passed, bool(passed), crosscheck)
     for outcome in outcomes:
         name = outcome.source.name
+        if name in failed:
+            continue
         members = [outcome] if outcome.status == "bumped" and outcome.blocked_reasons else []
         write(f"review-{name}", f"fix(catalog): bump {name}", members, False, crosscheck)
 
@@ -2725,7 +2742,7 @@ def cmd_update(
                 blocked, reading = consult_reader(
                     source, repo_dir, entry.ref, resolved_sha, blocked, texts_dir, verdicts_dir
                 )
-            except (CatalogError, subprocess.CalledProcessError, OSError, ValueError) as exc:
+            except (CatalogError, subprocess.CalledProcessError, OSError, ValueError, RecursionError) as exc:
                 any_error = True
                 any_blocked = True
                 outcomes.append(
@@ -2770,7 +2787,7 @@ def cmd_update(
         title = "fix(catalog): bump pinned plugins" if bumped_count > 0 else ""
 
     crosscheck = None if (skip_apm_crosscheck or any_error) else run_apm_crosscheck(updated_text)
-    if groups_dir and not any_error:
+    if groups_dir:
         line_by_name = {source.name: entry.ref_line_idx for source, entry in matched}
         write_groups(groups_dir, original_text, updates, outcomes, line_by_name, labels, crosscheck)
     if summary_path:

@@ -23,15 +23,15 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-# A longer change is split between its files. A file that is too long alone waits; nothing is ever cut to fit.
+# A longer change is split between its files, and a very long file into sections. Nothing is ever left out to fit.
 MAX_REQUEST_CHARS = 300_000
-MAX_FILE_BYTES = 250_000
+MAX_SECTION_CHARS = 150_000
+MAX_CHANGES_CHARS = 40_000
+OVERLAP_LINES = 100
+MAX_BASE_CHARS = 90_000
 MAX_QUOTED_CHARS = 200
-MAX_NOTES = 200
-# Shows every text in full: a change can uncover something far away from it. Only a file that is
-# too long for that gets fewer unchanged lines around each change, and the reader is told so.
+# Shows every text in full: a change can uncover something far away from it.
 ALL_LINES = 10_000_000
-CONTEXT_LINES = (ALL_LINES, 1000, 100, 25)
 # Characters that Unicode calls default-ignorable, and the blank braille pattern.
 INVISIBLE = re.compile(
     "[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u2800"
@@ -66,11 +66,16 @@ where the plugin's purpose does not explain it;
 Normal for plugins, and no reason by itself: hooks, scripts, MCP servers and manifests that do the plugin's documented \
 job; firm wording such as "always" or "must"; ordinary commands of the tool the plugin is about; tests, examples, \
 documentation, typo fixes, version numbers. Test data and documentation may show an attack in order to detect or explain it. \
-A careless but openly described choice inside the plugin's own task, such as a risky flag of a tool that only handles \
-the plugin's own local files, a possible cost, or an install script of a known package, is odd and not harmful: \
-report it as a finding with `harmful` false.
+A careless but openly described choice inside the plugin's own task, such as starting a browser without its sandbox to \
+render the plugin's own local page, a possible cost, or an install script of a known package, is odd and not harmful. \
+The same goes for an ordinary bug or a rare edge case in code that otherwise does what it says. \
+Report these as findings with `harmful` false.
 
-Judge the changed lines, and use the unchanged ones to understand them.
+Judge the changed lines, and use the unchanged ones to understand them. Unchanged text is already installed: it counts \
+only if the change uncovers it, moves it into effect or gives it another meaning. If a file can be run only since this \
+change, all of its text counts. A very long file comes in sections, and you see one `section` of it. `all_changes` repeats \
+every change in the whole file, so that you can tell whether one of them affects the text here. If it is too long to \
+repeat, judge all of the text here as if it were new.
 
 Answer with one entry for every file in `files`, with exactly the same path. `change` says in one short sentence what \
 changed. `verdict` is "harmless", "harmful", or "unclear" if you cannot tell, for example because the change starts to use \
@@ -133,10 +138,12 @@ def _git(repo_dir: Path, *args: str) -> bytes:
     return subprocess.run(command, cwd=repo_dir, check=True, capture_output=True).stdout
 
 
-def _show(repo_dir: Path, old_sha: str, new_sha: str, path: str, status: str, old_mode: str, new_mode: str) -> dict:
-    """Show one changed file in full. `--text` keeps upstream attributes from hiding a file as binary.
+def _show(repo_dir: Path, old_sha: str, new_sha: str, path: str, status: str, old_mode: str, new_mode: str) -> list[dict]:
+    """Show one changed file in full, a very long one in sections that overlap.
 
-    Raises ValueError for a path that is not exactly one changed, ordinary file with readable text.
+    `--text` keeps upstream attributes from hiding a file as binary. Raises
+    ValueError for a path that is not exactly one changed, ordinary file with
+    readable text.
     """
     # A pathspec also matches everything below a directory of that name.
     where = (old_sha, new_sha, "--", f":(literal){path}")
@@ -147,32 +154,60 @@ def _show(repo_dir: Path, old_sha: str, new_sha: str, path: str, status: str, ol
     if not {old_mode, new_mode} <= {"000000", "100644", "100755"}:
         raise ValueError(f"not an ordinary file: {path!r}")
     file = {"path": path, "status": {"A": "added", "D": "deleted"}.get(status, "changed")}
-    for lines in CONTEXT_LINES:
+    if new_mode == "100755":
+        file["executable"] = "yes" if old_mode == new_mode or status == "A" else "yes, since this change"
+
+    def hunks_with(lines: int) -> tuple[bytes, bytes]:
         shown = _git(
             repo_dir, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--text",
             f"--unified={lines}", *where,
         )
-        _header, found, hunks = shown.partition(b"\n@@ ")
-        if lines != ALL_LINES:
-            file["context"] = f"long file: only {lines} unchanged lines are shown around each change"
-        if len(hunks) <= MAX_FILE_BYTES:
-            break
-    if new_mode == "100755":
-        file["executable"] = "yes" if old_mode == new_mode or status == "A" else "yes, since this change"
-    if found:
-        try:
-            file["diff"] = "@@ " + hunks.decode("utf-8")
-        except UnicodeDecodeError:
-            if status != "D":
-                raise ValueError(f"not a readable text: {path!r}") from None
-            file["diff"] = "(this file was no text and is gone)"
-    elif status in {"A", "D"}:
-        file["diff"] = "(an empty file)"
-    elif old_mode != new_mode:
-        file["diff"] = "(the text is the same; only the right to run it changed)"
-    else:
-        raise ValueError(f"no readable difference: {path!r}")
-    return file
+        return shown.partition(b"\n@@ ")[1:]
+
+    found, hunks = hunks_with(ALL_LINES)
+    try:
+        if found:
+            diff = "@@ " + hunks.decode("utf-8")
+        elif status in {"A", "D"}:
+            diff = "(an empty file)"
+        elif old_mode != new_mode:
+            # Git shows no text here, but a new right to run a file matters because of what is in it.
+            text = _git(repo_dir, "cat-file", "blob", f"{new_sha}:{path}").decode("utf-8")
+            diff = "(only the right to run it changed; this is its text)\n" + "\n".join(f" {t}" for t in text.split("\n"))
+        else:
+            raise ValueError(f"no readable difference: {path!r}")
+    except UnicodeDecodeError:
+        if status != "D":
+            raise ValueError(f"not a readable text: {path!r}") from None
+        diff = "(this file was no text and is gone)"
+    sections = _sections(diff)
+    if len(sections) == 1:
+        return [{**file, "diff": diff}]
+    # A change can alter what the text in another section means, so every section comes with all changes.
+    changes = "@@ " + hunks_with(3)[1].decode("utf-8") if found else ""
+    file["all_changes"] = changes if _chars(changes) <= MAX_CHANGES_CHARS else "(too long to repeat here)"
+    return [{**file, "section": f"{i} of {len(sections)}", "diff": text} for i, text in enumerate(sections, 1)]
+
+
+def _sections(diff: str) -> list[str]:
+    """Split a long diff between its lines. Each section repeats the last lines of the one before."""
+    if _chars(diff) <= MAX_SECTION_CHARS:
+        return [diff]
+    sections: list[list[str]] = [[]]
+    used = 0
+    for line in diff.split("\n"):
+        size = _chars(line)
+        if sections[-1] and used + size > MAX_SECTION_CHARS:
+            repeated: list[str] = []
+            for earlier in reversed(sections[-1][-OVERLAP_LINES:]):
+                if _chars("\n".join([earlier, *repeated])) > MAX_SECTION_CHARS // 10:
+                    break
+                repeated.insert(0, earlier)
+            sections.append(repeated)
+            used = sum(_chars(text) for text in repeated)
+        sections[-1].append(line)
+        used += size
+    return ["\n".join(section) for section in sections]
 
 
 def build_requests(
@@ -189,20 +224,23 @@ def build_requests(
         raise ValueError("no changed file")
     base = {
         "prompt": PROMPT_ID, "plugin": plugin, "repository": repo, "old": old_sha, "new": new_sha,
-        "notes": [str(note)[:300] for note in (notes or [])[:MAX_NOTES]],
+        "notes": [str(note) for note in notes or []],
         "all_files": sorted(path for path, *_rest in files),
     }
+    if _chars(base) > MAX_BASE_CHARS:
+        raise ValueError("too many files or remarks")
     room = MAX_REQUEST_CHARS - _chars({**base, "files": []}) - 100
     parts: list[list[dict]] = [[]]
     used = 0
     for file in sorted(files):
-        shown = _show(repo_dir, old_sha, new_sha, *file)
-        size = _chars(shown) + 2
-        if parts[-1] and used + size > room:
-            parts.append([])
-            used = 0
-        parts[-1].append(shown)
-        used += size
+        for shown in _show(repo_dir, old_sha, new_sha, *file):
+            size = _chars(shown) + 2
+            # An answer names a file by its path, so two sections never share a request.
+            if parts[-1] and (used + size > room or parts[-1][-1]["path"] == shown["path"]):
+                parts.append([])
+                used = 0
+            parts[-1].append(shown)
+            used += size
     return [{**base, "part": f"{i} of {len(parts)}", "files": part} for i, part in enumerate(parts, 1)]
 
 
@@ -236,15 +274,15 @@ def unreadable(request: dict) -> str | None:
             if not line.startswith("-") and any(_is_hidden(line, i) for i in range(len(line))):
                 return f"invisible or control characters in {quoted(path)}"
     if _chars(request) > MAX_REQUEST_CHARS:
-        return f"{quoted(request['files'][0]['path'])} is longer than {MAX_REQUEST_CHARS} characters"
+        return f"a line of {quoted(request['files'][0]['path'])} is longer than a request can be"
     return None
 
 
-def quoted(text: str) -> str:
+def quoted(text: str, limit: int = MAX_QUOTED_CHARS) -> str:
     """Show text from outside as one short line of code, so that it stays inert in a pull request."""
     flat = "".join(c if c.isprintable() else " " for c in str(text)).replace("`", "'")
     flat = re.sub(r"\s+", " ", flat).strip()
-    return f"`{flat[:MAX_QUOTED_CHARS]}{'…' if len(flat) > MAX_QUOTED_CHARS else ''}`"
+    return f"`{flat[:limit]}{'…' if len(flat) > limit else ''}`"
 
 
 def no_verdict(request: dict, why: str) -> dict:
