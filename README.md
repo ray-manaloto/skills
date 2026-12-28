@@ -115,13 +115,14 @@ the answer's schema and the checks are in
   Hooks, scripts, manifests and the like always wait for a person.
 - A verdict counts only for the exact same plugin, commits and text.
 - Anything but a complete "harmless" means that the bump waits: an error, a
-  timeout, no credit, invisible characters, or a change over 300,000 characters.
+  timeout, no credit, invisible characters, or texts over 300,000 characters.
 - What it objects to is quoted in the pull request.
 
 It signs in with Workload Identity Federation and needs four repository
 variables with IDs from the Claude Console: `ANTHROPIC_FEDERATION_RULE_ID`,
 `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID` and
-`ANTHROPIC_WORKSPACE_ID`. Without them every changed text waits. No reader
+`ANTHROPIC_WORKSPACE_ID`. The federation rule must accept this repository's
+`refs/heads/main` only. Without the variables every changed text waits. No reader
 catches everything, so this lowers the risk of an unread text but does not
 remove it.
 

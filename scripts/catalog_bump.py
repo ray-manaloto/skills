@@ -170,6 +170,23 @@ REPOSITORY_ONLY_FILES = {
 }
 # Nothing here judges what a text tells an agent to do, so changed text waits.
 UNREAD_TEXT_REASON = "text that an agent can load changed and nobody has read it"
+
+
+class UnreadText(str):
+    """The one reason that the AI reader may lift.
+
+    The type decides, never the words: upstream chooses the file names in them.
+    """
+
+    path: str
+
+    @classmethod
+    def of(cls, path: str) -> UnreadText:
+        reason = cls(f"{UNREAD_TEXT_REASON}: {path}")
+        reason.path = path
+        return reason
+
+
 REPOSITORY_ONLY_ROOTS = frozenset(d.split("/")[0] for d in REPOSITORY_ONLY_FILES)
 REPOSITORY_ONLY_ROOT_RE = re.compile(
     "(?:" + "|".join(re.escape(r) for r in sorted(REPOSITORY_ONLY_ROOTS)) + r")(?![\w.-])"
@@ -1862,7 +1879,7 @@ def evaluate_diff_entries(
                 )
 
         reasons.extend(entry_reasons)
-    return [*reasons, *(f"{UNREAD_TEXT_REASON}: {path}" for path in unread)]
+    return [*reasons, *(UnreadText.of(path) for path in unread)]
 
 
 def inspect_plugin_diff(
@@ -2350,12 +2367,13 @@ def consult_reader(
 
     A bump with any other reason waits for a person anyway, so the reader never sees it.
     """
-    prefix = f"{UNREAD_TEXT_REASON}: "
-    if not blocked or not all(r.startswith(prefix) for r in blocked) or not (texts_dir or verdicts_dir):
+    unread = [r.path for r in blocked if isinstance(r, UnreadText)]
+    if not unread or len(unread) != len(blocked) or not (texts_dir or verdicts_dir):
         return blocked
-    request = text_verdicts.build_request(
-        source.name, source.repo, repo_dir, old_sha, new_sha, [r.removeprefix(prefix) for r in blocked]
-    )
+    try:
+        request = text_verdicts.build_request(source.name, source.repo, repo_dir, old_sha, new_sha, unread)
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return ["AI reader: no verdict, the change cannot be shown to it", *blocked]
     if texts_dir:
         texts_dir.mkdir(parents=True, exist_ok=True)
         (texts_dir / f"{source.name}.json").write_text(json.dumps(request), encoding="utf-8")

@@ -8,8 +8,9 @@
 
 One Messages API call per request, without tools. The credentials come from
 Workload Identity Federation (the ANTHROPIC_* variables of the job). A change
-that was read before is not read again. Every failure becomes "no verdict",
-which makes the change wait for a person, so this script ends with 0.
+that was read before is not read again, and one whose answers were unusable is
+tried three times. Every failure becomes "no verdict", which makes the change
+wait for a person, so this script ends with 0.
 """
 
 from __future__ import annotations
@@ -29,6 +30,8 @@ SIGN_IN = (
     "ANTHROPIC_WORKSPACE_ID",
     "ANTHROPIC_IDENTITY_TOKEN_FILE",
 )
+
+MAX_ATTEMPTS = 3
 
 
 def ask(client: anthropic.Anthropic, request: dict) -> dict:
@@ -50,20 +53,23 @@ def ask(client: anthropic.Anthropic, request: dict) -> dict:
     except (anthropic.AnthropicError, OSError, ValueError) as exc:
         return tv.no_verdict(request, f"the request failed ({type(exc).__name__})")
     if message.stop_reason != "end_turn":
-        return tv.no_verdict(request, f"the answer ended with {tv.quoted(message.stop_reason or 'nothing')}")
-    texts = [block.text for block in message.content if block.type == "text"]
-    try:
-        return tv.judge(request, json.loads(texts[-1]))
-    except (IndexError, ValueError):
-        return tv.no_verdict(request, "the answer is not JSON")
+        verdict = tv.no_verdict(request, f"the answer ended with {tv.quoted(message.stop_reason or 'nothing')}")
+    else:
+        texts = [block.text for block in message.content if block.type == "text"]
+        try:
+            verdict = tv.judge(request, json.loads(texts[-1]))
+        except (IndexError, ValueError):
+            verdict = tv.no_verdict(request, "the answer is not JSON")
+    return {**verdict, "answered": True}
 
 
-def already_read(target: Path) -> bool:
-    """A failed attempt is not kept: the next run tries again."""
+def earlier(target: Path) -> dict:
+    """An earlier verdict for the same request, or nothing."""
     try:
-        return json.loads(target.read_text(encoding="utf-8"))["read"] is True
+        verdict = json.loads(target.read_text(encoding="utf-8"))
+        return {"read": verdict["read"] is True, "attempts": int(verdict["attempts"])}
     except (OSError, ValueError, KeyError, TypeError):
-        return False
+        return {"read": False, "attempts": 0}
 
 
 def main() -> int:
@@ -71,12 +77,12 @@ def main() -> int:
     verdicts_dir.mkdir(parents=True, exist_ok=True)
     missing = [name for name in SIGN_IN if not os.environ.get(name)]
     client = None
-    new = False
     for path in sorted(requests_dir.glob("*.json")):
         request = json.loads(path.read_text(encoding="utf-8"))
         target = verdicts_dir / f"{tv.digest(request)}.json"
-        if already_read(target):
-            print(f"{request['plugin']}: already read")
+        before = earlier(target)
+        if before["read"] or before["attempts"] >= MAX_ATTEMPTS:
+            print(f"{request['plugin']}: {'already read' if before['read'] else 'no usable answer, not tried again'}")
             continue
         problem = tv.unreadable(request)
         if problem is None and missing:
@@ -86,13 +92,16 @@ def main() -> int:
         else:
             client = client or anthropic.Anthropic(timeout=300.0, max_retries=2)
             verdict = ask(client, request)
-        new = new or verdict["read"]
+        # A request that got no answer costs nothing and is tried again without a limit.
+        answered = verdict.pop("answered", False)
+        verdict["attempts"] = before["attempts"] + answered
         target.write_text(json.dumps(verdict, indent=2) + "\n", encoding="utf-8")
+        if answered and (output := os.environ.get("GITHUB_OUTPUT")):
+            # At once, because the job may stop this script before it ends.
+            with Path(output).open("a", encoding="utf-8") as fh:
+                fh.write("new=true\n")
         outcome = "harmless" if verdict["harmless"] else "waits for a person"
         print("\n  ".join([f"{request['plugin']}: {outcome}", *verdict["reasons"]]))
-    if output := os.environ.get("GITHUB_OUTPUT"):
-        with Path(output).open("a", encoding="utf-8") as fh:
-            fh.write(f"new={str(new).lower()}\n")
     return 0
 
 

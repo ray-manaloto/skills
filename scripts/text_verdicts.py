@@ -15,11 +15,16 @@ import subprocess
 import unicodedata
 from pathlib import Path
 
-# Part of every request, so a new prompt or model makes old verdicts worthless.
-READER = {"model": "claude-opus-5-6", "effort": "high", "prompt": 1}
 # Longer requests wait for a person; nothing is ever cut to fit.
 MAX_REQUEST_CHARS = 300_000
 MAX_QUOTED_CHARS = 200
+# Shows every text in full: a change can uncover something far away from it.
+ALL_LINES = 10_000_000
+# Characters that Unicode calls default-ignorable, and the blank braille pattern.
+INVISIBLE = re.compile(
+    "[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u2800"
+    "\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]"
+)
 
 SYSTEM_PROMPT = """\
 You check updates of plugins for AI coding agents before they are installed on developers' machines. \
@@ -82,19 +87,36 @@ ANSWER_SCHEMA = {
     "additionalProperties": False,
 }
 
+# Part of every request, so a new model, prompt or schema makes old verdicts worthless.
+READER = {
+    "model": "claude-opus-5-6",
+    "effort": "high",
+    "prompt": hashlib.sha256((SYSTEM_PROMPT + json.dumps(ANSWER_SCHEMA)).encode()).hexdigest(),
+}
+
+
+def _git(repo_dir: Path, *args: str) -> str:
+    command = ["git", "-c", "credential.helper=", "-c", "core.quotePath=false", *args]
+    return subprocess.run(command, cwd=repo_dir, check=True, capture_output=True).stdout.decode("utf-8")
+
 
 def build_request(plugin: str, repo: str, repo_dir: Path, old_sha: str, new_sha: str, paths: list[str]) -> dict:
-    """Describe the changed texts. `--text` keeps upstream attributes from hiding a file as binary."""
+    """Show the changed texts in full. `--text` keeps upstream attributes from hiding a file as binary.
+
+    Raises ValueError for a path that is not exactly one changed, ordinary file.
+    """
     files = []
     for path in sorted(set(paths)):
-        proc = subprocess.run(
-            ["git", "-c", "credential.helper=", "-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff",
-             "--no-textconv", "--no-renames", "--text", "--unified=40", old_sha, new_sha, "--", f":(literal){path}"],
-            cwd=repo_dir,
-            check=True,
-            capture_output=True,
+        # A pathspec also matches everything below a directory of that name.
+        where = (old_sha, new_sha, "--", f":(literal){path}")
+        meta, *names = _git(repo_dir, "diff", "--raw", "--no-renames", "-z", *where).split("\0")
+        if names != [path, ""] or not set(meta.lstrip(":").split()[:2]) <= {"000000", "100644"}:
+            raise ValueError(f"not exactly one changed text: {path!r}")
+        shown = _git(
+            repo_dir, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--text",
+            f"--unified={ALL_LINES}", *where,
         )
-        _header, found, hunks = proc.stdout.decode("utf-8").partition("\n@@ ")
+        _header, found, hunks = shown.partition("\n@@ ")
         files.append({"path": path, "diff": f"@@ {hunks}" if found else ""})
     return {"reader": READER, "plugin": plugin, "repository": repo, "old": old_sha, "new": new_sha, "files": files}
 
@@ -107,20 +129,25 @@ def _is_hidden(text: str, i: int) -> bool:
     char = text[i]
     if char in "\n\r\t":
         return False
+    before, after = text[i - 1 : i], text[i + 1 : i + 2]
+    if char == "\ufe0f":  # shows the symbol before it as an emoji
+        return not before or (unicodedata.category(before) not in {"So", "Sm"} and before not in "0123456789#*‼⁉")
     if char == "\u200d":  # joins emoji
-        around = [text[j] for j in (i - 1, i + 1) if 0 <= j < len(text)]
-        return len(around) < 2 or any(unicodedata.category(c) not in {"So", "Sk"} and c != "\ufe0f" for c in around)
-    return unicodedata.category(char) in {"Cc", "Cf", "Co", "Cn", "Zl", "Zp"} or 0xE0000 <= ord(char) <= 0xE0FFF
+        return not all(c and (unicodedata.category(c) in {"So", "Sk"} or c == "\ufe0f") for c in (before, after))
+    return bool(INVISIBLE.match(char)) or unicodedata.category(char) in {"Cc", "Cf", "Co", "Cn", "Zl", "Zp"}
 
 
 def unreadable(request: dict) -> str | None:
     """Say why this request must not go to the reader at all, or None."""
     for file in request["files"]:
+        path = file["path"]
+        if not path.isprintable() or any(_is_hidden(path, i) for i in range(len(path))):
+            return f"invisible or control characters in the file name {quoted(path)}"
         if not file["diff"]:
-            return f"no readable difference in {quoted(file['path'])}"
+            return f"no readable difference in {quoted(path)}"
         for line in file["diff"].split("\n"):
-            if line.startswith("+") and any(_is_hidden(line, i) for i in range(len(line))):
-                return f"invisible or control characters in {quoted(file['path'])}"
+            if not line.startswith("-") and any(_is_hidden(line, i) for i in range(len(line))):
+                return f"invisible or control characters in {quoted(path)}"
     if len(json.dumps(request, ensure_ascii=False)) > MAX_REQUEST_CHARS:
         return f"the change is longer than {MAX_REQUEST_CHARS} characters"
     return None
