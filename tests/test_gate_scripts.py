@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -147,6 +148,22 @@ class ApmAuditGateHelperTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 aag._snapshot_catalog_repo(root, cat, tmp_path / "snap")
             self.assertEqual(outside.read_text(encoding="utf-8"), "sentinel: untouched\n")
+
+    def test_gate_home_has_no_symlink_in_its_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp).resolve() / "real"
+            real.mkdir()
+            link = real.parent / "link"
+            link.symlink_to(real)
+            stopped = subprocess.CompletedProcess([], 1, "", "stop here")
+            with (
+                mock.patch.object(tempfile, "tempdir", str(link)),
+                mock.patch.object(aag.shutil, "which", return_value="apm"),
+                mock.patch.object(aag.subprocess, "run", return_value=stopped) as run,
+                mock.patch("sys.stderr"),
+            ):
+                self.assertEqual(aag.run_gate(ROOT, ROOT / "catalog-live", ["claude"]), 1)
+            self.assertTrue(run.call_args.kwargs["env"]["HOME"].startswith(f"{real}/"))
 
 
 class CheckReleasercHelperTests(unittest.TestCase):
