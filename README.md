@@ -96,7 +96,8 @@ because it cannot judge what a text tells an agent to do. Only files in
 [AI reader](#the-ai-reader) can lift that. Bumps that pass the guard share the pull request on
 `catalog/auto`, which merges by itself. Every other plugin gets its own pull
 request on `catalog/review-<plugin>` with the label `ready-for-agent`
-and waits for a yes. The comment line above each pin lets these pull requests
+and waits for a yes. A plugin that is one folder of a larger repository gets no
+bump while that folder stays the same. The comment line above each pin lets these pull requests
 merge independently. If one falls too far behind `main` to be refreshed, the
 job fails and says which branch to delete.
 [`release.yml`](.github/workflows/release.yml) cuts semver tags through
@@ -141,7 +142,9 @@ dependencies:
 
 Its first plugin is the Claude Code plugin of [mise](https://github.com/jdx/mise).
 It brings a `SessionStart` hook that loads the tools and `[env]` of the current
-project before each Bash command.
+project before each Bash command. The hourly job also bumps this package, from
+[`catalog-live-sources.toml`](catalog-live-sources.toml), on `catalog-live/auto`
+and `catalog-live/review-<plugin>`.
 
 ## Updates
 

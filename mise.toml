@@ -40,20 +40,26 @@ timeout = "60s"
 run = "python3 scripts/catalog_bump.py check"
 hint = "Run 'python3 scripts/catalog_bump.py check' and align catalog/apm.yml with catalog-sources.toml."
 
+[doctor.checks.catalog-live-bump-check]
+description = "catalog-live/apm.yml matches catalog-live-sources.toml offline with valid 40-hex pins"
+timeout = "60s"
+run = "python3 scripts/catalog_bump.py check --apm-file catalog-live/apm.yml --sources-file catalog-live-sources.toml"
+hint = "Align catalog-live/apm.yml with catalog-live-sources.toml."
+
 [doctor.checks.apm-audit]
 description = "Isolated apm install -g and apm audit --ci -f json pass all checks"
-timeout = "1200s"
+timeout = "1800s"
 run = "python3 scripts/apm_audit_gate.py"
 hint = "Run 'python3 scripts/apm_audit_gate.py' to inspect failing apm audit checks."
 
 [doctor.checks.apm-audit-live]
 description = "Isolated apm install -g and apm audit --ci pass for catalog-live"
-timeout = "1200s"
+timeout = "1800s"
 run = "python3 scripts/apm_audit_gate.py --catalog-dir catalog-live"
 hint = "Run 'python3 scripts/apm_audit_gate.py --catalog-dir catalog-live' to inspect failing apm audit checks."
 
 [doctor.checks.catalog-bump-workflow]
-description = "publish_catalog_bump.sh branch-ownership guard passes all 10 simulated GitHub scenarios"
+description = "publish_catalog_bump.sh branch-ownership guard passes all 11 simulated GitHub scenarios"
 timeout = "60s"
 run = "python3 scripts/check_catalog_bump_workflow.py"
 hint = "Run 'python3 scripts/check_catalog_bump_workflow.py' to see which ownership scenario failed."

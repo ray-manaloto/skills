@@ -2,10 +2,13 @@
 # Open, refresh or close the pull request of one catalog bump group.
 # catalog-bump.yml runs this once per group that `catalog_bump.py update --groups-dir` wrote.
 # Needs BUMP_BRANCH, GROUP_DIR, APP_SLUG, REPO_FULL_NAME and GH_TOKEN.
+# CATALOG and SOURCES name the package's manifest and its tracking file.
 set -euo pipefail
+CATALOG="${CATALOG:-catalog/apm.yml}"
+SOURCES="${SOURCES:-catalog-sources.toml}"
 
-cp "${GROUP_DIR}/apm.yml" catalog/apm.yml
-python3 scripts/catalog_bump.py check
+cp "${GROUP_DIR}/apm.yml" "${CATALOG}"
+python3 scripts/catalog_bump.py check --apm-file "${CATALOG}" --sources-file "${SOURCES}"
 
 open_prs_json="$(gh pr list --head "${BUMP_BRANCH}" --state open --limit 100 --json number,isCrossRepository,baseRefName,author)"
 pr_info="$(printf '%s' "${open_prs_json}" | python3 -c '
@@ -46,7 +49,7 @@ case "${pr_info}" in
     ;;
 esac
 
-if git diff --quiet -- catalog/apm.yml && [[ -z "${pr}" ]]; then
+if git diff --quiet -- "${CATALOG}" && [[ -z "${pr}" ]]; then
   echo "Catalog pins unchanged."
   exit 0
 fi
@@ -59,8 +62,8 @@ verify_bot_owned_tip() {
   merge_base="$(git merge-base HEAD "${oid}")"
   local local_changed
   local_changed="$(git diff --name-only "${merge_base}..${oid}")"
-  if [[ "${local_changed}" != "catalog/apm.yml" ]]; then
-    echo "Refusing to touch ${BUMP_BRANCH}: diff ${merge_base}..${oid} touches files other than catalog/apm.yml." >&2
+  if [[ "${local_changed}" != "${CATALOG}" ]]; then
+    echo "Refusing to touch ${BUMP_BRANCH}: diff ${merge_base}..${oid} touches files other than ${CATALOG}." >&2
     return 1
   fi
   local compare_json
@@ -68,7 +71,7 @@ verify_bot_owned_tip() {
   local is_bot_only
   is_bot_only="$(printf '%s' "${compare_json}" | python3 -c '
 import json, sys
-slug, oid = sys.argv[1], sys.argv[2]
+slug, oid, catalog = sys.argv[1:4]
 d = json.load(sys.stdin)
 ahead_by = d.get("ahead_by")
 commits = d.get("commits") or []
@@ -79,7 +82,7 @@ if commits[-1].get("sha") != oid:
     print("false")
     raise SystemExit(0)
 files = [f.get("filename") for f in (d.get("files") or [])]
-if files != ["catalog/apm.yml"]:
+if files != [catalog]:
     print("false")
     raise SystemExit(0)
 author_logins = {f"{slug}[bot]", f"app/{slug}"}
@@ -101,7 +104,7 @@ for c in commits:
         print("false")
         raise SystemExit(0)
 print("true")
-' "${APP_SLUG}" "${oid}")"
+' "${APP_SLUG}" "${oid}" "${CATALOG}")"
   if [[ "${is_bot_only}" != "true" ]]; then
     echo "Refusing to touch ${BUMP_BRANCH}: tip ${oid} lacks verified GitHub-signed bot-only provenance." >&2
     return 1
@@ -114,8 +117,8 @@ create_signed_commit() {
   local new_oid
   new_oid="$(python3 -c '
 import base64, json, sys
-repo, branch, expected_oid, headline = sys.argv[1:5]
-with open("catalog/apm.yml", "rb") as fh:
+repo, branch, expected_oid, headline, catalog = sys.argv[1:6]
+with open(catalog, "rb") as fh:
     b64 = base64.b64encode(fh.read()).decode("ascii")
 query = (
     "mutation($input: CreateCommitOnBranchInput!) { "
@@ -128,12 +131,12 @@ payload = {
             "branch": {"repositoryNameWithOwner": repo, "branchName": branch},
             "expectedHeadOid": expected_oid,
             "message": {"headline": headline},
-            "fileChanges": {"additions": [{"path": "catalog/apm.yml", "contents": b64}]},
+            "fileChanges": {"additions": [{"path": catalog, "contents": b64}]},
         }
     },
 }
 print(json.dumps(payload))
-' "${REPO_FULL_NAME}" "${BUMP_BRANCH}" "${expected_oid}" "${headline}" | \
+' "${REPO_FULL_NAME}" "${BUMP_BRANCH}" "${expected_oid}" "${headline}" "${CATALOG}" | \
     gh api graphql --input - --jq '.data.createCommitOnBranch.commit.oid')"
   if [[ ! "${new_oid}" =~ ^[0-9a-f]{40}$ ]]; then
     echo "createCommitOnBranch returned invalid commit SHA: ${new_oid}" >&2
@@ -142,7 +145,7 @@ print(json.dumps(payload))
   printf '%s\n' "${new_oid}"
 }
 
-if git diff --quiet -- catalog/apm.yml; then
+if git diff --quiet -- "${CATALOG}"; then
   close_note="Nothing left to bump here: main matches upstream, or the change moved to another bump pull request."
   echo "Catalog pins unchanged."
   git fetch origin "refs/heads/${BUMP_BRANCH}:refs/remotes/origin/${BUMP_BRANCH}"
@@ -165,7 +168,7 @@ fi
 title="$(cat "${GROUP_DIR}/title")"
 auto_merge="$(cat "${GROUP_DIR}/auto-merge")"
 {
-  echo "Automated bump of pinned catalog plugins in \`catalog/apm.yml\`."
+  echo "Automated bump of pinned catalog plugins in \`${CATALOG}\`."
   echo
   cat "${GROUP_DIR}/summary.md"
 } > "${GROUP_DIR}/body.md"
@@ -210,17 +213,17 @@ if [[ "${has_remote}" == "true" ]]; then
   # Apply only this group's bump to the commit where the branch started. Copying
   # newer pins of other plugins from main would conflict once those move again.
   merge_base="$(git merge-base HEAD "${remote_oid}")"
-  git show "${merge_base}:catalog/apm.yml" > "${GROUP_DIR}/branch-base.yml"
-  git show "HEAD:catalog/apm.yml" > "${GROUP_DIR}/main.yml"
+  git show "${merge_base}:${CATALOG}" > "${GROUP_DIR}/branch-base.yml"
+  git show "HEAD:${CATALOG}" > "${GROUP_DIR}/main.yml"
   if ! git merge-file -p "${GROUP_DIR}/branch-base.yml" "${GROUP_DIR}/main.yml" "${GROUP_DIR}/apm.yml" \
     > "${GROUP_DIR}/branch.yml"; then
     echo "::error::${BUMP_BRANCH} started too far behind main and would conflict. Close its pull request and delete the branch; the next run opens a new one." >&2
     exit 1
   fi
-  cp "${GROUP_DIR}/branch.yml" catalog/apm.yml
-  if git show "refs/remotes/origin/${BUMP_BRANCH}:catalog/apm.yml" | cmp -s - catalog/apm.yml; then
+  cp "${GROUP_DIR}/branch.yml" "${CATALOG}"
+  if git show "refs/remotes/origin/${BUMP_BRANCH}:${CATALOG}" | cmp -s - "${CATALOG}"; then
     expected_head="${remote_oid}"
-    echo "Remote ${BUMP_BRANCH} catalog/apm.yml already matches; skipping commit."
+    echo "Remote ${BUMP_BRANCH} ${CATALOG} already matches; skipping commit."
     committed=false
   else
     expected_head="$(create_signed_commit "${remote_oid}" "${title}")"
