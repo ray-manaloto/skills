@@ -92,7 +92,8 @@ Per-plugin tracking modes live in [`catalog-sources.toml`](catalog-sources.toml)
 [`scripts/catalog_bump.py`](scripts/catalog_bump.py) (with a fail-closed diff
 guard and anti-downgrade check). The guard also stops every changed text,
 because it cannot judge what a text tells an agent to do. Only the counters in
-`.github/traffic/` pass. Bumps that pass the guard share the pull request on
+`.github/traffic/` pass. If nothing else stops a bump, an
+[AI reader](#the-ai-reader) can lift that. Bumps that pass the guard share the pull request on
 `catalog/auto`, which merges by itself. Every other plugin gets its own pull
 request on `catalog/review-<plugin>` with the label `ready-for-agent`
 and waits for a yes. The comment line above each pin lets these pull requests
@@ -101,6 +102,28 @@ job fails and says which branch to delete.
 [`release.yml`](.github/workflows/release.yml) cuts semver tags through
 `semantic-release` only when catalog commits land (`chore:` commits such as
 `sync.yml` produce no release).
+
+### The AI reader
+
+[`scripts/read_texts.py`](scripts/read_texts.py) asks Claude whether a changed
+text may be installed without a person reading it. It runs in a job of its own
+that has no tools for the model, no write access and no stored key. The prompt,
+the answer's schema and the checks are in
+[`scripts/text_verdicts.py`](scripts/text_verdicts.py).
+
+- It only sees bumps that the guard stopped for unread text and nothing else.
+  Hooks, scripts, manifests and the like always wait for a person.
+- A verdict counts only for the exact same plugin, commits and text.
+- Anything but a complete "harmless" means that the bump waits: an error, a
+  timeout, no credit, invisible characters, or a change over 300,000 characters.
+- What it objects to is quoted in the pull request.
+
+It signs in with Workload Identity Federation and needs four repository
+variables with IDs from the Claude Console: `ANTHROPIC_FEDERATION_RULE_ID`,
+`ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID` and
+`ANTHROPIC_WORKSPACE_ID`. Without them every changed text waits. No reader
+catches everything, so this lowers the risk of an unread text but does not
+remove it.
 
 ### The live package
 

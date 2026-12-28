@@ -35,6 +35,8 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
+import text_verdicts
+
 ROOT = Path(__file__).resolve().parent.parent
 APM_FILE = ROOT / "catalog" / "apm.yml"
 CATALOG_SOURCES_FILE = ROOT / "catalog-sources.toml"
@@ -239,6 +241,7 @@ class BumpOutcome:
     status: str  # "unchanged", "bumped", "ahead-of-tag", "ahead-of-branch", "broken-subpath"
     blocked_reasons: tuple[str, ...] = ()
     error: str | None = None
+    cleared_by_reader: bool = False
 
 
 def git(
@@ -2175,6 +2178,8 @@ def format_summary(
                 f"- **{s.name}** (`{s.repo}`, {tag_info}): "
                 f"[`{outcome.old_sha[:7]}...{outcome.new_sha[:7]}`]({compare})"
             )
+            if outcome.cleared_by_reader:
+                lines.append("  - Texts changed. The AI reader read them and found nothing.")
             if outcome.blocked_reasons:
                 lines.append("  - **Auto-merge blocked:**")
                 shown = outcome.blocked_reasons[:MAX_REASONS_PER_PLUGIN]
@@ -2198,7 +2203,7 @@ def format_summary(
     elif bumped and auto_merge:
         lines += [
             "",
-            "All changed paths passed the fail-closed diff guard; auto-merge allowed.",
+            "All changes passed the fail-closed diff guard; auto-merge allowed.",
         ]
 
     if apm_crosscheck is not None:
@@ -2332,6 +2337,34 @@ def validate_local_catalog_deps(apm_file: Path, apm_text: str) -> None:
             raise CatalogError(f"local catalog dependency must not be a symlink: {raw_path!r}")
 
 
+def consult_reader(
+    source: PluginSource,
+    repo_dir: Path,
+    old_sha: str,
+    new_sha: str,
+    blocked: list[str],
+    texts_dir: Path | None,
+    verdicts_dir: Path | None,
+) -> list[str]:
+    """Return the reasons that still block after the AI reader, which may only lift "unread text".
+
+    A bump with any other reason waits for a person anyway, so the reader never sees it.
+    """
+    prefix = f"{UNREAD_TEXT_REASON}: "
+    if not blocked or not all(r.startswith(prefix) for r in blocked) or not (texts_dir or verdicts_dir):
+        return blocked
+    request = text_verdicts.build_request(
+        source.name, source.repo, repo_dir, old_sha, new_sha, [r.removeprefix(prefix) for r in blocked]
+    )
+    if texts_dir:
+        texts_dir.mkdir(parents=True, exist_ok=True)
+        (texts_dir / f"{source.name}.json").write_text(json.dumps(request), encoding="utf-8")
+    if verdicts_dir:
+        cleared, reasons = text_verdicts.apply_verdict(request, verdicts_dir)
+        return [] if cleared else [*reasons, *blocked]
+    return blocked
+
+
 def cmd_check(apm_file: Path, sources_file: Path) -> None:
     sources = load_catalog_sources(sources_file)
     apm_text = apm_file.read_text(encoding="utf-8")
@@ -2392,6 +2425,8 @@ def cmd_update(
     skip_apm_crosscheck: bool,
     base_sources_file: Path | None = None,
     groups_dir: Path | None = None,
+    texts_dir: Path | None = None,
+    verdicts_dir: Path | None = None,
 ) -> int:
     sources = load_catalog_sources(sources_file)
     old_names: set[str] | None = None
@@ -2481,6 +2516,10 @@ def cmd_update(
                     *extra_blocks,
                     *inspect_plugin_diff(repo_dir, entry.ref, resolved_sha, source.path),
                 ]
+                unread = bool(blocked)
+                blocked = consult_reader(
+                    source, repo_dir, entry.ref, resolved_sha, blocked, texts_dir, verdicts_dir
+                )
             except (CatalogError, subprocess.CalledProcessError, OSError, ValueError) as exc:
                 any_error = True
                 any_blocked = True
@@ -2507,6 +2546,7 @@ def cmd_update(
                     resolved_ref=ref_label,
                     status="bumped",
                     blocked_reasons=tuple(blocked),
+                    cleared_by_reader=unread and not blocked,
                 )
             )
 
@@ -2593,6 +2633,12 @@ def main() -> int:
         type=Path,
         help="write one directory per pull request here: auto, and review-<plugin> per plugin",
     )
+    update.add_argument(
+        "--texts-dir", type=Path, help="write a request for the AI reader here per plugin that only has unread text"
+    )
+    update.add_argument(
+        "--verdicts-dir", type=Path, help="lift \"unread text\" where a verdict of the AI reader here allows it"
+    )
     update.add_argument("--skip-apm-crosscheck", action="store_true")
 
     args = parser.parse_args()
@@ -2613,6 +2659,8 @@ def main() -> int:
             skip_apm_crosscheck=args.skip_apm_crosscheck,
             base_sources_file=args.base_sources,
             groups_dir=args.groups_dir,
+            texts_dir=args.texts_dir,
+            verdicts_dir=args.verdicts_dir,
         )
     except (CatalogError, subprocess.CalledProcessError) as exc:
         detail = getattr(exc, "stderr", None)
