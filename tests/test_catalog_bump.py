@@ -771,6 +771,31 @@ class CatalogParsingTests(unittest.TestCase):
             for _, new in shas.values():
                 self.assertIn(new, merged.stdout)
 
+    def test_a_bump_moves_the_tag_comment_with_the_pin(self) -> None:
+        old, new = "1" * 40, "2" * 40
+        text = f"      ref: {old} # v1\n    # name\n    - o/a#{old}\n"
+        updates = {0: (old, new), 2: (old, new)}
+        self.assertEqual(
+            cb.rewrite_apm_yml_refs(text, updates, {0: "v2"}), f"      ref: {new} # v2\n    # name\n    - o/a#{new}\n"
+        )
+        # Without a usable tag the old comment would be wrong, so it goes.
+        for labels in (None, {0: "v2\n- x"}):
+            self.assertIn(f"      ref: {new}\n", cb.rewrite_apm_yml_refs(text, updates, labels))
+
+    def test_installed_folder_unchanged(self) -> None:
+        for before, after, subpath, expected in (
+            ({"p/a": "1", "b": "1"}, {"b": "2"}, "p", True),
+            ({"p/a": "1"}, {"p/a": "2"}, "p", False),
+            ({"p/a": "1"}, {"p/b": "1"}, "p", False),
+            ({"p/a": "-> ../b", "b": "1"}, {"b": "2"}, "p", False),
+            ({"a": "1"}, {"b": "1"}, "", False),
+            ({"a": "1"}, {"b": "1"}, "missing", False),
+        ):
+            with self.subTest(before=before, after=after), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                old, new = AncestorAndDiffGuardTests._commit_two(repo, before, after)
+                self.assertIs(cb.installed_folder_unchanged(repo, old, new, subpath), expected)
+
     def test_adjacent_pins_are_refused(self) -> None:
         entries = cb.parse_apm_yml(f"dependencies:\n  apm:\n    - o/a#{'1' * 40}\n    - o/b#{'2' * 40}\n")
         with self.assertRaisesRegex(cb.CatalogError, "adjacent"):
@@ -857,33 +882,37 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             reasons = cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")
             self.assertTrue(any("PyYAML" in r for r in reasons), reasons)
 
+    @staticmethod
+    def _commit_two(repo: Path, before: dict[str, str], after: dict[str, str]) -> list[str]:
+        """Commit `before`, then `after` on top. A value "-> x" is a symlink to x."""
+        env = {**os.environ, "HK": "0", "GIT_CONFIG_GLOBAL": "/dev/null"}
+        subprocess.run(["git", "init", "-q", "."], cwd=repo, check=True, env=env)
+        shas = []
+        for files in (before, after):
+            for name, content in files.items():
+                path = repo / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if content.startswith("-> "):
+                    path.symlink_to(content[3:])
+                else:
+                    path.write_text(content, encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, env=env)
+            subprocess.run(
+                ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x"],
+                cwd=repo,
+                check=True,
+                env=env,
+            )
+            head = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, env=env, capture_output=True, text=True
+            )
+            shas.append(head.stdout.strip())
+        return shas
+
     def _inspect(self, before: dict[str, str], after: dict[str, str], subpath: str = "") -> list[str]:
-        """Commit `before`, then `after` on top, and inspect the diff. A value "-> x" is a symlink to x."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            env = {**os.environ, "HK": "0", "GIT_CONFIG_GLOBAL": "/dev/null"}
-            subprocess.run(["git", "init", "-q", "."], cwd=repo, check=True, env=env)
-            shas = []
-            for files in (before, after):
-                for name, content in files.items():
-                    path = repo / name
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    if content.startswith("-> "):
-                        path.symlink_to(content[3:])
-                    else:
-                        path.write_text(content, encoding="utf-8")
-                subprocess.run(["git", "add", "."], cwd=repo, check=True, env=env)
-                subprocess.run(
-                    ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x"],
-                    cwd=repo,
-                    check=True,
-                    env=env,
-                )
-                head = subprocess.run(
-                    ["git", "rev-parse", "HEAD"], cwd=repo, check=True, env=env, capture_output=True, text=True
-                )
-                shas.append(head.stdout.strip())
-            return cb.inspect_plugin_diff(repo, shas[0], shas[1], subpath)
+            old, new = self._commit_two(Path(tmp), before, after)
+            return cb.inspect_plugin_diff(Path(tmp), old, new, subpath)
 
     def test_repository_only_files(self) -> None:
         for path, content, passes in (

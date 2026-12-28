@@ -49,18 +49,13 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
-          set +e
-          python3 scripts/catalog_bump.py update --dry-run \
-            --groups-dir "${RUNNER_TEMP}/groups"
-          rc=$?
-          set -e
-          if [[ "${rc}" -eq 2 ]]; then
-            echo "broken_subpaths=true" >> "${GITHUB_OUTPUT}"
-          elif [[ "${rc}" -ne 0 ]]; then
-            exit "${rc}"
-          else
-            echo "broken_subpaths=false" >> "${GITHUB_OUTPUT}"
-          fi
+          # A failed package must not hold back the other one; the last step reports it.
+          for package in catalog catalog-live; do
+            python3 scripts/catalog_bump.py update --dry-run \
+              --apm-file "${package}/apm.yml" --sources-file "${package}-sources.toml" \
+              --groups-dir "${RUNNER_TEMP}/groups/${package}" ||
+              echo "failed=true" >> "${GITHUB_OUTPUT}"
+          done
 
       - name: Open or refresh the catalog bump pull requests
         env:
@@ -68,18 +63,23 @@ jobs:
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
           REPO_FULL_NAME: ${{ github.repository }}
         run: |
+          shopt -s nullglob
           failed=0
-          for group in "${RUNNER_TEMP}"/groups/*/; do
-            name="$(basename "${group}")"
-            echo "::group::catalog/${name}"
+          for group in "${RUNNER_TEMP}"/groups/*/*/; do
+            group="${group%/}"
+            branch="${group#"${RUNNER_TEMP}/groups/"}" # such as catalog/auto or catalog-live/review-mise
+            package="${branch%%/*}"
+            echo "::group::${branch}"
             # A refused branch must not hold back the other groups.
-            BUMP_BRANCH="catalog/${name}" GROUP_DIR="${group%/}" bash scripts/publish_catalog_bump.sh || failed=1
+            BUMP_BRANCH="${branch}" GROUP_DIR="${group}" \
+              CATALOG="${package}/apm.yml" SOURCES="${package}-sources.toml" \
+              bash scripts/publish_catalog_bump.sh || failed=1
             echo "::endgroup::"
           done
           exit "${failed}"
 
-      - name: Fail if any pinned upstream subpath is missing
-        if: ${{ steps.resolve.outputs.broken_subpaths == 'true' }}
+      - name: Fail if a lookup failed or a pinned upstream subpath is missing
+        if: ${{ steps.resolve.outputs.failed == 'true' }}
         run: |
-          echo "One or more pinned catalog subpaths are missing upstream; see job summary for details." >&2
+          echo "A lookup failed or a pinned subpath is missing upstream; see the resolve step and the job summary." >&2
           exit 1

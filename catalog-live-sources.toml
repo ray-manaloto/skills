@@ -1,0 +1,5 @@
+[[plugin]]
+name = "mise"
+repo = "jdx/mise"
+path = "packaging/claude-code/mise"
+track = "tag"
