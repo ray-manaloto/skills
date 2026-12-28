@@ -12,7 +12,7 @@ dependencies:
       ref: db52e28f4d9ded852ab3942cea316258ae4ef346
       targets: [claude]
     # demolab
-    - google-gemini/demolab#482f4ef68d6faf4daca4443aca7a63d073f8f21d
+    - google-gemini/demolab#19edd061dae1c4d792928177b7b8a16f0de8e7b6
     # egm
     - google/elephant-goldfish-model#3eeb6e990fce6b160e68811fb7534247c6a26a80
     # gemini-skills
