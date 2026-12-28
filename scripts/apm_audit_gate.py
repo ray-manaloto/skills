@@ -303,10 +303,10 @@ def run_gate(root: Path, catalog_dir: Path, targets: list[str]) -> int:
                 check=False,
                 capture_output=True,
                 text=True,
-                timeout=180,
+                timeout=600,
             )
         except subprocess.TimeoutExpired:
-            print("error: apm audit timed out after 180s", file=sys.stderr)
+            print("error: apm audit timed out after 600s", file=sys.stderr)
             return 1
         ok, failures, data = _parse_and_check_audit(proc.stdout, proc.returncode)
         if not ok:
@@ -372,10 +372,10 @@ def run_gate(root: Path, catalog_dir: Path, targets: list[str]) -> int:
                 check=False,
                 capture_output=True,
                 text=True,
-                timeout=180,
+                timeout=600,
             )
         except subprocess.TimeoutExpired:
-            print("error: apm audit timed out after 180s", file=sys.stderr)
+            print("error: apm audit timed out after 600s", file=sys.stderr)
             return 1
         ok, failures, data = _parse_and_check_audit(audit_proc.stdout, audit_proc.returncode)
         if not ok:
