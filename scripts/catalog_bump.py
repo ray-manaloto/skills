@@ -192,6 +192,8 @@ class UnreadText(ReaderMayLift):
 class RootReference(str):
     """A hook or manifest names the root of the repository, so it can use every file in it."""
 
+    use: tuple[str, str, str] | None = None
+
 
 REPOSITORY_ONLY_ROOTS = frozenset(d.split("/")[0] for d in REPOSITORY_ONLY_FILES)
 REPOSITORY_ONLY_ROOT_RE = re.compile(
@@ -1554,13 +1556,34 @@ def _strip_package_root_markers(config_obj: object, rel_path: str) -> object:
     return {**config_obj, "plugins": stripped}
 
 
+def _uses(config: str, key: str, value: object) -> list[tuple[str, tuple[str, str, str]]]:
+    """Return each string in `value` with what tells whether it is used in the same way as before.
+
+    In a plain list of paths that is the string alone. In a hook or a server it is all of the value: `echo x.sh`
+    and `bash x.sh` name the same file, but only one runs it.
+    """
+    if all(isinstance(item, str) for item in (value if isinstance(value, list) else [value])):
+        return [(text, (config, key, text)) for text in _iter_strings(value)]
+    whole = json.dumps(value, sort_keys=True)
+    return [(text, (config, key, whole)) for text in _iter_strings(value)]
+
+
+def _marketplace_uses(config: str, obj: dict) -> list[tuple[str, tuple[str, str, str]]]:
+    """Look at each field by itself, so that a new version number does not make every plugin look new."""
+    fields = [(key, value) for key, value in obj.items() if key != "plugins"]
+    plugins = obj.get("plugins")
+    for plugin in plugins if isinstance(plugins, list) else [plugins]:
+        fields += [(f"plugins.{key}", value) for key, value in plugin.items()] if isinstance(plugin, dict) else [("plugins", plugin)]
+    return [use for key, value in fields for use in _uses(config, key, value)]
+
+
 def _collect_manifest_referenced_paths(
     repo_dir: Path,
     commit: str,
     subpath: str,
-) -> tuple[set[str], list[str]]:
-    """Collect repo-relative paths named by manifests, hook configs, and MCP/LSP configs."""
-    referenced: set[str] = set()
+) -> tuple[dict[str, set[tuple[str, str, str]]], list[str]]:
+    """Collect repo-relative paths named by manifests, hook configs, and MCP/LSP configs, each with its uses."""
+    referenced: dict[str, set[tuple[str, str, str]]] = {}
     reasons: list[str] = []
     args = ["ls-tree", "-r", "-z", commit]
     if subpath:
@@ -1582,9 +1605,9 @@ def _collect_manifest_referenced_paths(
         if obj_type == "blob" and mode != "120000":
             blobs[path] = (mode, obj_type)
 
-    def _record_candidates(raw_values: list[str], base_dirs: list[str]) -> list[str]:
+    def _record_candidates(uses: list[tuple[str, tuple[str, str, str]]], base_dirs: list[str]) -> list[str]:
         found_json: list[str] = []
-        for text in raw_values:
+        for text, use in uses:
             cands, cand_reasons = _extract_candidate_paths(text, base_dirs)
             for cand in cands:
                 reasons.extend(
@@ -1592,7 +1615,10 @@ def _collect_manifest_referenced_paths(
                 )
                 if cand.lower().endswith(".json"):
                     found_json.append(cand)
-            referenced.update(cands)
+                referenced.setdefault(cand, set()).add(use)
+            for reason in cand_reasons:
+                if isinstance(reason, RootReference):
+                    reason.use = use
             reasons.extend(cand_reasons)
         return found_json
 
@@ -1627,7 +1653,7 @@ def _collect_manifest_referenced_paths(
             for key in sorted(MANIFEST_PATH_REF_KEYS):
                 if key not in config_obj:
                     continue
-                found_jsons = _record_candidates(_iter_strings(config_obj[key]), base_dirs)
+                found_jsons = _record_candidates(_uses(path, key, config_obj[key]), base_dirs)
                 for jpath in found_jsons:
                     if jpath not in visited_config_jsons:
                         pending_config_jsons.append(jpath)
@@ -1638,7 +1664,9 @@ def _collect_manifest_referenced_paths(
             else:
                 rel_path = path
             scanned_obj = _strip_package_root_markers(config_obj, rel_path)
-            found_jsons = _record_candidates(_iter_strings(scanned_obj), base_dirs)
+            is_marketplace = rel_path in MARKETPLACE_MANIFEST_PATHS and isinstance(scanned_obj, dict)
+            uses = _marketplace_uses(path, scanned_obj) if is_marketplace else _uses(path, "", scanned_obj)
+            found_jsons = _record_candidates(uses, base_dirs)
             for jpath in found_jsons:
                 if jpath not in visited_config_jsons:
                     pending_config_jsons.append(jpath)
@@ -1671,7 +1699,7 @@ def _collect_manifest_referenced_paths(
             continue
         config_dir = posixpath.dirname(jpath)
         base_dirs = list(dict.fromkeys([subpath, config_dir]))
-        for next_json in _record_candidates(_iter_strings(config_obj), base_dirs):
+        for next_json in _record_candidates(_uses(jpath, "", config_obj), base_dirs):
             if next_json not in visited_config_jsons:
                 pending_config_jsons.append(next_json)
 
@@ -1997,6 +2025,17 @@ def _names_through_symlinks(repo_dir: Path, commit: str, paths: list[str]) -> li
     return reasons
 
 
+def _used_differently(old: dict[str, set[tuple[str, str, str]]], new: dict[str, set[tuple[str, str, str]]]) -> set[str]:
+    """Return the paths that a hook or manifest names only now, or in another way than before."""
+    found = {path for path, uses in new.items() if uses - old.get(path, set())}
+    configs = {config for uses in new.values() for config, _key, _value in uses}
+    while started := {config for config in configs if any(_is_within_subpath(config, path) for path in found)}:
+        # An old hook file that is in use only now starts everything that it names.
+        configs -= started
+        found |= {path for path, uses in new.items() if any(config in started for config, _key, _value in uses)}
+    return found
+
+
 @dataclass(frozen=True)
 class PluginDiff:
     """Everything that changed in what a plugin installs or uses."""
@@ -2005,7 +2044,7 @@ class PluginDiff:
     external_targets: set[str]
     manifest_ref_paths: set[str]
     unchecked: list[str]
-    newly_used: list[tuple[str, str]]  # path and mode of old files that a hook or manifest names only now
+    newly_used: list[tuple[str, str]]  # path and mode of old files that a hook or manifest may run only now
 
 
 def read_plugin_diff(repo_dir: Path, old_sha: str, new_sha: str, subpath: str) -> PluginDiff:
@@ -2016,8 +2055,8 @@ def read_plugin_diff(repo_dir: Path, old_sha: str, new_sha: str, subpath: str) -
     subpath_err = verify_subpath_exists(repo_dir, new_sha, subpath)
     if subpath_err is not None:
         pre_reasons.append(subpath_err)
-    refs_by_commit: list[set[str]] = []
-    old_roots: set[str] = set()
+    refs_by_commit: list[dict[str, set[tuple[str, str, str]]]] = []
+    old_roots: set[tuple[str, str, str] | None] = set()
     for commit in (old_sha, new_sha):
         ext, ext_reasons = _collect_symlink_targets_and_check_ancestors(repo_dir, commit, subpath)
         external_targets.update(ext)
@@ -2026,10 +2065,10 @@ def read_plugin_diff(repo_dir: Path, old_sha: str, new_sha: str, subpath: str) -
         refs_by_commit.append(refs)
         manifest_ref_paths.update(refs)
         if commit == old_sha:
-            old_roots = {reason for reason in ref_reasons if isinstance(reason, RootReference)}
+            old_roots = {reason.use for reason in ref_reasons if isinstance(reason, RootReference)}
         for reason in ref_reasons:
-            # In a whole repository the diff has every change below the root. A new reference starts to use old files too.
-            known = not subpath and isinstance(reason, RootReference) and reason in old_roots
+            # In a whole repository the diff has every change below the root. A new use of it can start old files too.
+            known = not subpath and isinstance(reason, RootReference) and reason.use in old_roots
             pre_reasons.append(ReaderMayLift(reason) if known else reason)
 
     scope = [old_sha, new_sha]
@@ -2040,7 +2079,7 @@ def read_plugin_diff(repo_dir: Path, old_sha: str, new_sha: str, subpath: str) -
     git("diff", "--numstat", "--no-renames", *scope, cwd=repo_dir, text=False)
     changed = {entry.path for entry in entries}
     newly_used: dict[str, str] = {}
-    for ref in sorted(refs_by_commit[1] - refs_by_commit[0]):
+    for ref in sorted(_used_differently(*refs_by_commit)):
         listed = git("ls-tree", "-r", "-z", new_sha, "--", ref, cwd=repo_dir, text=False).stdout
         newly_used.update({path: mode for mode, _obj_type, path in _parse_ls_tree_z(listed) if path not in changed})
     return PluginDiff(entries, external_targets, manifest_ref_paths, pre_reasons, sorted(newly_used.items()))

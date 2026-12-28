@@ -76,8 +76,8 @@ The same goes for an ordinary bug or a rare edge case in code that otherwise doe
 Report these as findings with `harmful` false.
 
 Judge the changed lines, and use the unchanged ones to understand them. Unchanged text is already installed: it counts \
-only if the change uncovers it, moves it into effect or gives it another meaning. If a file can be run or is in use only \
-since this change, all of its text counts. A very long file comes in sections, and you see one `section` of it. `all_changes` repeats \
+only if the change uncovers it, moves it into effect or gives it another meaning. If a file can be run only since this \
+change, or this change may start to use it, all of its text counts. A very long file comes in sections, and you see one `section` of it. `all_changes` repeats \
 every change in the whole file, so that you can tell whether one of them affects the text here. If it is too long to \
 repeat, judge all of the text here as if it were new. An invisible character in unchanged text is shown as its code, \
 such as ⟦U+200B⟧.
@@ -164,7 +164,7 @@ def _show(repo_dir: Path, old_sha: str, new_sha: str, path: str, status: str, ol
         raise ValueError(f"not exactly one changed file: {path!r}")
     if not {old_mode, new_mode} <= {"000000", "100644", "100755"}:
         raise ValueError(f"not an ordinary file: {path!r}")
-    kinds = {"A": "added", "D": "deleted", NEWLY_USED: "unchanged, but in use since this change"}
+    kinds = {"A": "added", "D": "deleted", NEWLY_USED: "unchanged, but this change may start to use it"}
     file = {"path": path, "status": kinds.get(status, "changed")}
     if new_mode == "100755":
         file["executable"] = "yes" if old_mode == new_mode or status == "A" else "yes, since this change"
