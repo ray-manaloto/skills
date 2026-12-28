@@ -86,8 +86,17 @@ jobs:
           git commit --quiet --message "${commit_title}"
           auto_merge="$(cat "${RUNNER_TEMP}/auto-merge")"
           if [[ -n "${pr}" && "${auto_merge}" != "true" ]]; then
-            # Turn auto-merge off before new commits can satisfy the checks.
-            gh pr merge "${pr}" --disable-auto || true
+            # Turn auto-merge off before new commits can satisfy the checks, and
+            # stop before the push if that fails.
+            auto_enabled="$(gh pr view "${pr}" --json autoMergeRequest --jq '.autoMergeRequest != null')"
+            case "${auto_enabled}" in
+              true) gh pr merge "${pr}" --disable-auto ;;
+              false) ;;
+              *)
+                echo "Unexpected autoMergeRequest state: ${auto_enabled}" >&2
+                exit 1
+                ;;
+            esac
           fi
           git push --force origin "${SYNC_BRANCH}"
           if [[ -n "${pr}" ]]; then
@@ -96,8 +105,8 @@ jobs:
             gh pr create --head "${SYNC_BRANCH}" --base main \
               --title "${commit_title}" --body-file "${RUNNER_TEMP}/body.md"
           fi
-          # Only Markdown and license changes merge without review. Scripts
-          # and other files wait for a person, which the label shows.
+          # Only a sync without changed files merges without review. Every
+          # other one waits for a person, which the label shows.
           if [[ "${auto_merge}" == "true" ]]; then
             gh pr merge "${SYNC_BRANCH}" --auto --squash
             if [[ -n "${pr}" ]]; then

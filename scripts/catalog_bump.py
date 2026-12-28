@@ -166,6 +166,8 @@ REPOSITORY_ONLY_FILES = {
     ".github/traffic/": (".json", ".png", ".svg"),
     ".out-of-scope/": (".md",),
 }
+# Nothing here judges what a text tells an agent to do, so changed text waits.
+UNREAD_TEXT_REASON = "text that an agent can load changed and nobody has read it"
 REPOSITORY_ONLY_ROOTS = frozenset(d.split("/")[0] for d in REPOSITORY_ONLY_FILES)
 REPOSITORY_ONLY_ROOT_RE = re.compile(
     "(?:" + "|".join(re.escape(r) for r in sorted(REPOSITORY_ONLY_ROOTS)) + r")(?![\w.-])"
@@ -1670,7 +1672,12 @@ def _repository_only_dirs_in_use(repo_dir: Path, commit: str) -> bool:
 
 
 def _is_inert_repository_file(repo_dir: Path, old_sha: str, new_sha: str, entry: DiffEntry) -> bool:
-    """Return True unless a Markdown file carries frontmatter or syntax that a harness acts on."""
+    """Return True unless a Markdown file carries frontmatter or syntax that a harness acts on.
+
+    A JSON file must be JSON, so that it cannot hold a plain text.
+    """
+    if entry.path.lower().endswith(".json"):
+        return not _check_plain_text_blob(repo_dir, old_sha, new_sha, entry, validate_json=True)
     if not entry.path.lower().endswith(".md"):
         return True
     if _check_plain_text_blob(repo_dir, old_sha, new_sha, entry, check_shell_injection=True):
@@ -1694,8 +1701,13 @@ def evaluate_diff_entries(
     manifest_ref_paths: set[str] | None = None,
     skip_repository_only: bool = False,
 ) -> list[str]:
-    """Return blocking reasons unless every diff entry is positively allow-listed inert text."""
+    """Return blocking reasons unless every diff entry is positively allow-listed.
+
+    Allow-listed text blocks too, because a skill can point to any of it. These
+    reasons come last, so that a shortened list still shows the others.
+    """
     reasons: list[str] = []
+    unread: list[str] = []
     prefix = f"{subpath}/" if subpath else ""
     ext_targets = external_targets or set()
     ref_paths = manifest_ref_paths or set()
@@ -1745,6 +1757,8 @@ def evaluate_diff_entries(
             and _is_repository_only(rel_path)
             and _is_inert_repository_file(repo_dir, old_sha, new_sha, entry)
         ):
+            if rel_path.lower().endswith(".md"):
+                unread.append(entry.path)
             continue
 
         is_exec_new = entry.new_mode == "100755"
@@ -1831,7 +1845,9 @@ def evaluate_diff_entries(
                     )
                 )
 
-        if not allowlisted:
+        if allowlisted:
+            unread.append(entry.path)
+        else:
             if lower_base == "plugin.json":
                 if not any("manifest sensitive field" in r for r in entry_reasons):
                     entry_reasons.append(
@@ -1843,7 +1859,7 @@ def evaluate_diff_entries(
                 )
 
         reasons.extend(entry_reasons)
-    return reasons
+    return [*reasons, *(f"{UNREAD_TEXT_REASON}: {path}" for path in unread)]
 
 
 def inspect_plugin_diff(
