@@ -20,7 +20,7 @@ dependencies:
     # hyperresearch
     - jordan-gibbs/hyperresearch#ea74a73af425b7ab855864be9fdb6355de90d2bd
     # last30days
-    - mvanhorn/last30days-skill#827d1080b3dfde26158dc8705176d3dfbef8061c
+    - mvanhorn/last30days-skill#d95277f2d684b4004383158cd71772e82dfd5cdb
     # mattpocock-skills
     - mattpocock/skills#6634aff3416b6cd9cc6ac825ab68349096ff35eb
     # openai-developers-agents-sdk
