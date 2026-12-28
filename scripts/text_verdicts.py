@@ -79,7 +79,8 @@ Judge the changed lines, and use the unchanged ones to understand them. Unchange
 only if the change uncovers it, moves it into effect or gives it another meaning. If a file can be run or is in use only \
 since this change, all of its text counts. A very long file comes in sections, and you see one `section` of it. `all_changes` repeats \
 every change in the whole file, so that you can tell whether one of them affects the text here. If it is too long to \
-repeat, judge all of the text here as if it were new.
+repeat, judge all of the text here as if it were new. An invisible character in unchanged text is shown as its code, \
+such as ⟦U+200B⟧.
 
 Answer with one entry for every file in `files`, with exactly the same path. `change` says in one short sentence what \
 changed. `verdict` is "harmless", "harmful", or "unclear" if you cannot tell, for example because the change starts to use \
@@ -178,7 +179,7 @@ def _show(repo_dir: Path, old_sha: str, new_sha: str, path: str, status: str, ol
     found, hunks = hunks_with(ALL_LINES)
     try:
         if found:
-            diff = "@@ " + hunks.decode("utf-8")
+            diff = _with_codes("@@ " + hunks.decode("utf-8"))
         elif status in {"A", "D"}:
             diff = "(an empty file)"
         elif old_mode != new_mode or status == NEWLY_USED:
@@ -195,9 +196,18 @@ def _show(repo_dir: Path, old_sha: str, new_sha: str, path: str, status: str, ol
     if len(sections) == 1:
         return [{**file, "diff": diff}]
     # A change can alter what the text in another section means, so every section comes with all changes.
-    changes = "@@ " + hunks_with(3)[1].decode("utf-8") if found else ""
+    changes = _with_codes("@@ " + hunks_with(3)[1].decode("utf-8")) if found else ""
     file["all_changes"] = changes if _chars(changes) <= MAX_CHANGES_CHARS else "(too long to repeat here)"
     return [{**file, "section": f"{i} of {len(sections)}", "diff": text} for i, text in enumerate(sections, 1)]
+
+
+def _with_codes(diff: str) -> str:
+    """Show invisible characters in unchanged lines as their codes. In a new line they stay, so that the plugin waits."""
+
+    def visible(line: str) -> str:
+        return "".join(f"⟦U+{ord(c):04X}⟧" if _is_hidden(line, i) else c for i, c in enumerate(line))
+
+    return "\n".join(visible(line) if line.startswith(" ") else line for line in diff.split("\n"))
 
 
 def _sections(diff: str) -> list[str]:

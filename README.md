@@ -121,7 +121,7 @@ the checks are in [`scripts/text_verdicts.py`](scripts/text_verdicts.py).
   an error, a timeout, no allowance, an incomplete answer, and anything that cannot
   be shown: new or changed pictures and other binary files, links, submodules,
   files that a link reaches through another link, invisible characters in a new
-  text, a line of over 150,000 characters, or
+  line, a line of over 150,000 characters, or
   a change that needs more than 40 requests.
 
 Longer updates are split between their files, and every part must be cleared. A

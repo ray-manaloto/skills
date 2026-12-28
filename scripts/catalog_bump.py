@@ -189,6 +189,10 @@ class UnreadText(ReaderMayLift):
     """Nothing but changed text. The reader's request needs no note about it."""
 
 
+class RootReference(str):
+    """A hook or manifest names the root of the repository, so it can use every file in it."""
+
+
 REPOSITORY_ONLY_ROOTS = frozenset(d.split("/")[0] for d in REPOSITORY_ONLY_FILES)
 REPOSITORY_ONLY_ROOT_RE = re.compile(
     "(?:" + "|".join(re.escape(r) for r in sorted(REPOSITORY_ONLY_ROOTS)) + r")(?![\w.-])"
@@ -1502,7 +1506,7 @@ def _extract_candidate_paths(value: str, base_dirs: list[str]) -> tuple[set[str]
                 reasons.append(f"manifest path reference escapes repository root: {token!r}")
                 continue
             if resolved == ".":
-                reasons.append(f"manifest path reference points to repository root: {token!r}")
+                reasons.append(RootReference(f"manifest path reference points to repository root: {token!r}"))
                 continue
             if resolved.startswith(":("):
                 reasons.append(f"manifest path reference contains git pathspec magic: {token!r}")
@@ -2013,6 +2017,7 @@ def read_plugin_diff(repo_dir: Path, old_sha: str, new_sha: str, subpath: str) -
     if subpath_err is not None:
         pre_reasons.append(subpath_err)
     refs_by_commit: list[set[str]] = []
+    old_roots: set[str] = set()
     for commit in (old_sha, new_sha):
         ext, ext_reasons = _collect_symlink_targets_and_check_ancestors(repo_dir, commit, subpath)
         external_targets.update(ext)
@@ -2020,7 +2025,12 @@ def read_plugin_diff(repo_dir: Path, old_sha: str, new_sha: str, subpath: str) -
         refs, ref_reasons = _collect_manifest_referenced_paths(repo_dir, commit, subpath)
         refs_by_commit.append(refs)
         manifest_ref_paths.update(refs)
-        pre_reasons.extend(ref_reasons)
+        if commit == old_sha:
+            old_roots = {reason for reason in ref_reasons if isinstance(reason, RootReference)}
+        for reason in ref_reasons:
+            # In a whole repository the diff has every change below the root. A new reference starts to use old files too.
+            known = not subpath and isinstance(reason, RootReference) and reason in old_roots
+            pre_reasons.append(ReaderMayLift(reason) if known else reason)
 
     scope = [old_sha, new_sha]
     if subpath:

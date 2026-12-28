@@ -113,6 +113,16 @@ class TextVerdictTests(unittest.TestCase):
     def test_a_hidden_character_in_a_file_name_never_reaches_the_reader(self) -> None:
         self.assertIn("invisible", tv.unreadable(self.request({"a\u200b\u202e.md": "x\n"})) or "")
 
+    def test_an_old_invisible_character_is_shown_as_its_code(self) -> None:
+        self.old = self.commit({"a.md": "one\nzero\u200bwidth\nbell\x07\n"})
+        request = self.request({"a.md": "one\nzero\u200bwidth\nbell\x07\nmore\n"})
+        self.assertIn("\n zero⟦U+200B⟧width\n bell⟦U+0007⟧\n+more\n", request["files"][0]["diff"])
+        self.assertIsNone(tv.unreadable(request))
+        (self.repo / "a.md").chmod(0o755)
+        self.old = self.git("rev-parse", "HEAD")
+        (request,) = self.requests(self.commit({}))
+        self.assertIn("invisible", tv.unreadable(request) or "")
+
     def test_an_answer_about_hidden_text_does_not_count(self) -> None:
         left, reading, _shown = self.consult(self.commit({"a.md": "one\nzero\u200bwidth\n"}))
         self.assertIn("invisible", left[0])
@@ -206,6 +216,19 @@ class TextVerdictTests(unittest.TestCase):
         self.old = self.commit({})
         new = self.commit({"hooks/hooks.json": hook("${CLAUDE_PLUGIN_ROOT}/scripts/tool")})
         self.assertEqual(self.consult(new)[1:], (None, []))
+
+    def test_only_an_old_reference_to_the_root_can_be_cleared(self) -> None:
+        def hook(command: str) -> str:
+            return json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": command}]}]}}) + "\n"
+
+        self.old = self.commit({"hooks/hooks.json": hook("true")})
+        self.assertEqual(self.consult(self.commit({"hooks/hooks.json": hook("ls -a .")}))[1:], (None, []))
+        for prefix in ("", "p/"):
+            with self.subTest(prefix=prefix):
+                root = "." if not prefix else "${CLAUDE_PLUGIN_ROOT}/.."
+                self.old = self.commit({f"{prefix}hooks/hooks.json": hook(f"ls {root}"), f"{prefix}a.md": "one\n"})
+                left, _reading, shown = self.consult(self.commit({f"{prefix}a.md": "more\n"}), subpath=prefix.rstrip("/"))
+                self.assertEqual((left == [], shown), (not prefix, [] if prefix else ["a.md"]), left)
 
     def test_a_change_that_needs_too_many_requests_waits(self) -> None:
         new = self.commit({f"{i}.md": f"{i} " * 40_000 + "\n" for i in range(9)})
