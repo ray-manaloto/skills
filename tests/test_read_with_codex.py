@@ -62,6 +62,35 @@ class ReadWithCodexTests(unittest.TestCase):
             with self.subTest(kind=kind), self.assertRaises(rc.Unusable):
                 rc.final_answer(events(CLEAN, {"type": kind}))
 
+    def test_a_message_before_an_error_is_no_answer(self) -> None:
+        rows = events(CLEAN).split("\n")
+        for late in ({"type": "error", "message": "x"}, {"type": "item.completed", "item": {"type": "error"}}):
+            with self.subTest(late=late), self.assertRaises(rc.Unusable):
+                rc.final_answer("\n".join([*rows[:-2], json.dumps(late), *rows[-2:]]))
+
+    def test_a_slow_plugin_holds_up_nothing_else(self) -> None:
+        requests = {name: {**REQUEST, "plugin": name} for name in ("a-slow", "b", "c")}
+        now = [0.0]
+
+        def ask(request: dict) -> object:
+            now[0] += 100
+            if request["plugin"] == "a-slow":
+                now[0] += rc.READING_TIME_S
+                raise rc.Unavailable("TimeoutExpired")
+            return CLEAN
+
+        with (
+            mock.patch.object(rc, "ask", side_effect=ask),
+            mock.patch.object(rc, "AT_ONCE", 1),
+            mock.patch.object(rc.time, "monotonic", side_effect=lambda: now[0]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            first = rc.read_all(requests, self.answers)
+            self.assertFalse(any("answer" in result for result in first.values()))
+            second = rc.read_all(requests, self.answers)
+        done = {name: "answer" in second[tv.digest(request)] for name, request in requests.items()}
+        self.assertEqual(done, {"a-slow": False, "b": True, "c": True})
+
     def test_an_unusable_answer_is_asked_for_three_times_at_most(self) -> None:
         for bad in ("no json", {"files": []}, {**CLEAN, "approved": True}, []):
             with self.subTest(bad=bad):
@@ -82,7 +111,7 @@ class ReadWithCodexTests(unittest.TestCase):
         big = {"answer": "x" * (rc.MAX_PAYLOAD_BYTES * 2 // 3)}
         results = {"1": dict(big), "2": dict(big), "3": dict(big), "4": {"problem": "z"}}
         seen = []
-        for _hour in range(3):
+        for _hour in range(6):
             with contextlib.redirect_stdout(io.StringIO()):
                 payload, sent = rc.pack(results)
             self.assertLessEqual(len(json.dumps(payload)), rc.MAX_PAYLOAD_BYTES)
@@ -90,7 +119,7 @@ class ReadWithCodexTests(unittest.TestCase):
             for digest in sent:
                 results[digest]["sent"] = results[digest].get("sent", 0) + 1
             seen += payload["answers"]
-        self.assertEqual(sorted(seen), ["1", "2", "3"])
+        self.assertEqual(sorted(seen), ["1", "1", "2", "2", "3", "3"])
 
     def test_an_answer_that_is_too_long_to_be_sent_does_not_count(self) -> None:
         result, _run = self.read(events({"files": [{**CLEAN["files"][0], "change": "x" * rc.MAX_PAYLOAD_BYTES}]}))

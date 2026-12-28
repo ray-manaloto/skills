@@ -109,7 +109,8 @@ job fails and says which branch to delete.
 
 ### The AI reader
 
-An AI reads every changed file of a plugin and says whether the update may be
+An AI reads every changed file of a plugin, and every old one that a hook or
+manifest starts to use, and says whether the update may be
 installed without a person reading it. It sees each file in full. A
 very long one comes in sections that overlap. The prompt, the answer's schema and
 the checks are in [`scripts/text_verdicts.py`](scripts/text_verdicts.py).
@@ -120,7 +121,8 @@ the checks are in [`scripts/text_verdicts.py`](scripts/text_verdicts.py).
   an error, a timeout, no allowance, an incomplete answer, and anything that cannot
   be shown: new or changed pictures and other binary files, links, submodules,
   files that a link reaches through another link, invisible characters in a new
-  text, or a line of over 150,000 characters.
+  text, a line of over 150,000 characters, or
+  a change that needs more than 40 requests.
 
 Longer updates are split between their files, and every part must be cleared. A
 verdict counts only for the exact same plugin, commits and files, so a newer pin

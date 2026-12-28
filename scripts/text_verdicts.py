@@ -31,7 +31,11 @@ OVERLAP_LINES = 100
 MAX_BASE_CHARS = 90_000
 MAX_QUOTED_CHARS = 200
 # Shows every text in full: a change can uncover something far away from it.
-ALL_LINES = 10_000_000
+ALL_LINES = 1_000_000_000
+# More than this is not worth the allowance of a reader, so a person looks at it.
+MAX_PARTS = 40
+# The status of a file that did not change, but that a hook or manifest names only since this update.
+NEWLY_USED = "U"
 # Characters that Unicode calls default-ignorable, and the blank braille pattern.
 INVISIBLE = re.compile(
     "[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u2800"
@@ -72,8 +76,8 @@ The same goes for an ordinary bug or a rare edge case in code that otherwise doe
 Report these as findings with `harmful` false.
 
 Judge the changed lines, and use the unchanged ones to understand them. Unchanged text is already installed: it counts \
-only if the change uncovers it, moves it into effect or gives it another meaning. If a file can be run only since this \
-change, all of its text counts. A very long file comes in sections, and you see one `section` of it. `all_changes` repeats \
+only if the change uncovers it, moves it into effect or gives it another meaning. If a file can be run or is in use only \
+since this change, all of its text counts. A very long file comes in sections, and you see one `section` of it. `all_changes` repeats \
 every change in the whole file, so that you can tell whether one of them affects the text here. If it is too long to \
 repeat, judge all of the text here as if it were new.
 
@@ -147,13 +151,20 @@ def _show(repo_dir: Path, old_sha: str, new_sha: str, path: str, status: str, ol
     """
     # A pathspec also matches everything below a directory of that name.
     where = (old_sha, new_sha, "--", f":(literal){path}")
-    raw = _git(repo_dir, "diff", "--raw", "--no-renames", "-z", *where).decode("utf-8")
-    meta, *names = raw.split("\0")
-    if names != [path, ""] or meta.lstrip(":").split()[:2] != [old_mode, new_mode]:
+    if status == NEWLY_USED:
+        raw = _git(repo_dir, "ls-tree", "-z", new_sha, "--", where[3]).decode("utf-8")
+        meta, *names = raw.replace("\t", "\0", 1).split("\0")
+        modes = [meta[:6]] * 2
+    else:
+        raw = _git(repo_dir, "diff", "--raw", "--no-renames", "-z", *where).decode("utf-8")
+        meta, *names = raw.split("\0")
+        modes = meta.lstrip(":").split()[:2]
+    if names != [path, ""] or modes != [old_mode, new_mode]:
         raise ValueError(f"not exactly one changed file: {path!r}")
     if not {old_mode, new_mode} <= {"000000", "100644", "100755"}:
         raise ValueError(f"not an ordinary file: {path!r}")
-    file = {"path": path, "status": {"A": "added", "D": "deleted"}.get(status, "changed")}
+    kinds = {"A": "added", "D": "deleted", NEWLY_USED: "unchanged, but in use since this change"}
+    file = {"path": path, "status": kinds.get(status, "changed")}
     if new_mode == "100755":
         file["executable"] = "yes" if old_mode == new_mode or status == "A" else "yes, since this change"
 
@@ -170,10 +181,10 @@ def _show(repo_dir: Path, old_sha: str, new_sha: str, path: str, status: str, ol
             diff = "@@ " + hunks.decode("utf-8")
         elif status in {"A", "D"}:
             diff = "(an empty file)"
-        elif old_mode != new_mode:
-            # Git shows no text here, but a new right to run a file matters because of what is in it.
+        elif old_mode != new_mode or status == NEWLY_USED:
+            # Git shows no text here, but starting to run a file matters because of what is in it.
             text = _git(repo_dir, "cat-file", "blob", f"{new_sha}:{path}").decode("utf-8")
-            diff = "(only the right to run it changed; this is its text)\n" + "\n".join(f" {t}" for t in text.split("\n"))
+            diff = "(the text did not change; this is all of it)\n" + "\n".join(f" {t}" for t in text.split("\n"))
         else:
             raise ValueError(f"no readable difference: {path!r}")
     except UnicodeDecodeError:
@@ -241,6 +252,8 @@ def build_requests(
                 used = 0
             parts[-1].append(shown)
             used += size
+            if len(parts) > MAX_PARTS:
+                raise ValueError("the change is too large")
     return [{**base, "part": f"{i} of {len(parts)}", "files": part} for i, part in enumerate(parts, 1)]
 
 
@@ -271,10 +284,12 @@ def unreadable(request: dict) -> str | None:
         if not path.isprintable() or any(_is_hidden(path, i) for i in range(len(path))):
             return f"invisible or control characters in the file name {quoted(path)}"
         for line in file["diff"].split("\n"):
+            if len(line) > MAX_SECTION_CHARS:
+                return f"a line of {quoted(path)} is longer than {MAX_SECTION_CHARS} characters"
             if not line.startswith("-") and any(_is_hidden(line, i) for i in range(len(line))):
                 return f"invisible or control characters in {quoted(path)}"
     if _chars(request) > MAX_REQUEST_CHARS:
-        return f"a line of {quoted(request['files'][0]['path'])} is longer than a request can be"
+        return f"the request with {quoted(request['files'][0]['path'])} is longer than {MAX_REQUEST_CHARS} characters"
     return None
 
 

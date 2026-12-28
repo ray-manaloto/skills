@@ -17,6 +17,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import text_verdicts as tv
@@ -25,7 +27,10 @@ ROOT = Path(__file__).resolve().parent.parent
 PACKAGES = ("catalog", "catalog-live")
 MODEL = "gpt-6.2-sol"
 EFFORT = "medium"
-TIMEOUT_S = 900
+TIMEOUT_S = 300
+# The next event is due after an hour. What is not read by then goes on in the next one.
+READING_TIME_S = 1200
+AT_ONCE = 4
 MAX_ATTEMPTS = 3
 # GitHub takes 65,535 characters of client_payload. What does not fit goes with a later event.
 MAX_PAYLOAD_BYTES = 60_000
@@ -59,7 +64,7 @@ def collect(requests_dir: Path) -> None:
 
 
 def final_answer(stdout: str) -> object:
-    """Return the last message of a finished turn in which Codex used no tool."""
+    """Return the message that ended a finished turn in which Codex used no tool."""
     try:
         events = [json.loads(line) for line in stdout.split("\n") if line.startswith("{")]
         items = [event["item"] for event in events if str(event["type"]).startswith("item.")]
@@ -68,7 +73,10 @@ def final_answer(stdout: str) -> object:
             raise Unusable(f"it tried to use a tool ({', '.join(used)})")
         if not events or events[-1]["type"] != "turn.completed":
             raise Unavailable("it did not finish")
-        return json.loads([item["text"] for item in items if item["type"] == "agent_message"][-1])
+        last = events[-2]  # After an error, an earlier message is no answer.
+        if last["type"] != "item.completed" or last["item"]["type"] != "agent_message":
+            raise Unusable("it did not end with an answer")
+        return json.loads(last["item"]["text"])
     except (ValueError, KeyError, TypeError, IndexError):
         raise Unusable("its answer is not JSON") from None
 
@@ -114,7 +122,7 @@ def load(path: Path) -> dict:
         return {}
 
 
-def read(name: str, request: dict, answers_dir: Path) -> dict:
+def read(name: str, request: dict, answers_dir: Path, deadline: float = float("inf")) -> dict:
     """Return the stored or new answer to one request, or the problem with it."""
     target = answers_dir / f"{tv.digest(request)}.json"
     stored = load(target)
@@ -124,16 +132,33 @@ def read(name: str, request: dict, answers_dir: Path) -> dict:
     attempts = int(stored.get("attempts", 0))
     if problem := tv.unreadable(request):
         stored = {**stored, "problem": problem}
+    elif attempts < MAX_ATTEMPTS and time.monotonic() > deadline:
+        stored = {**stored, "problem": stored.get("problem", "Codex: no time left in this hour")}
     elif attempts < MAX_ATTEMPTS:
         try:
             stored = {"answer": ask(request)}
         except Unusable as exc:
             stored = {**stored, "problem": f"Codex: {exc}", "attempts": attempts + 1}
         except Unavailable as exc:
-            stored = {**stored, "problem": f"Codex: {exc}", "attempts": attempts}
+            outages = stored.get("outages", 0) + 1
+            stored = {**stored, "problem": f"Codex: {exc}", "attempts": attempts, "outages": outages}
         target.write_text(json.dumps(stored), encoding="utf-8")
     print(f"{name}: {stored.get('problem', 'read')}")
     return stored
+
+
+def read_all(requests: dict[str, dict], answers_dir: Path) -> dict[str, dict]:
+    """Read several requests at once. Those that Codex failed on before go last, so they hold up nothing else."""
+
+    def failures(name: str) -> tuple[int, str]:
+        stored = load(answers_dir / f"{tv.digest(requests[name])}.json")
+        return stored.get("outages", 0) + stored.get("attempts", 0), name
+
+    deadline = time.monotonic() + READING_TIME_S
+    names = sorted(requests, key=failures)
+    with ThreadPoolExecutor(AT_ONCE) as pool:
+        found = pool.map(lambda name: read(name, requests[name], answers_dir, deadline), names)
+        return {tv.digest(requests[name]): result for name, result in zip(names, found, strict=True)}
 
 
 def size(value: object) -> int:
@@ -167,13 +192,11 @@ def main() -> int:
     state = Path(sys.argv[1])
     answers_dir = state / "answers"
     answers_dir.mkdir(parents=True, exist_ok=True)
-    results: dict[str, dict] = {}
     with tempfile.TemporaryDirectory(prefix="read-with-codex-") as tmp:
         requests_dir = Path(tmp)
         collect(requests_dir)
-        for path in sorted(requests_dir.glob("*.json")):
-            request = json.loads(path.read_text(encoding="utf-8"))
-            results[tv.digest(request)] = read(path.stem, request, answers_dir)
+        requests = {path.stem: json.loads(path.read_text(encoding="utf-8")) for path in requests_dir.glob("*.json")}
+    results = read_all(requests, answers_dir)
     payload, sent = pack(results)
     (state / "payload.json").write_text(json.dumps(payload), encoding="utf-8")
     for digest in sent:

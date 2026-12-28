@@ -1968,8 +1968,7 @@ def _gains_words(repo_dir: Path, old_sha: str, new_sha: str, entry: DiffEntry) -
 def _names_through_symlinks(repo_dir: Path, commit: str, paths: list[str]) -> list[str]:
     """Return reasons for changed files that a symlink can turn into a script, a hook or a skill.
 
-    The checks go by a file's own name. A link is harmless only from Markdown to
-    Markdown, which always gets the checks for tools, hooks and shell syntax.
+    The checks go by a file's own name, so the reader is told every other one.
     """
 
     def same(path: str) -> str:  # macOS disks ignore case and the way accents are written
@@ -1990,8 +1989,7 @@ def _names_through_symlinks(repo_dir: Path, commit: str, paths: list[str]) -> li
             if not _is_within_subpath(same(path), target):
                 continue
             shown = posixpath.join(link, same(path)[len(target) :].lstrip("/")).rstrip("/")
-            if not (path.lower().endswith(".md") and shown.endswith(".md")) or set(shown.split("/")) & SENSITIVE_DIRS:
-                reasons.append(ReaderMayLift(f"a symlink leads to a changed file, so {path} is also loaded as {shown}"))
+            reasons.append(ReaderMayLift(f"a symlink leads to a changed file, so {path} is also loaded as {shown}"))
     return reasons
 
 
@@ -2003,6 +2001,7 @@ class PluginDiff:
     external_targets: set[str]
     manifest_ref_paths: set[str]
     unchecked: list[str]
+    newly_used: list[tuple[str, str]]  # path and mode of old files that a hook or manifest names only now
 
 
 def read_plugin_diff(repo_dir: Path, old_sha: str, new_sha: str, subpath: str) -> PluginDiff:
@@ -2013,11 +2012,13 @@ def read_plugin_diff(repo_dir: Path, old_sha: str, new_sha: str, subpath: str) -
     subpath_err = verify_subpath_exists(repo_dir, new_sha, subpath)
     if subpath_err is not None:
         pre_reasons.append(subpath_err)
+    refs_by_commit: list[set[str]] = []
     for commit in (old_sha, new_sha):
         ext, ext_reasons = _collect_symlink_targets_and_check_ancestors(repo_dir, commit, subpath)
         external_targets.update(ext)
         pre_reasons.extend(ext_reasons)
         refs, ref_reasons = _collect_manifest_referenced_paths(repo_dir, commit, subpath)
+        refs_by_commit.append(refs)
         manifest_ref_paths.update(refs)
         pre_reasons.extend(ref_reasons)
 
@@ -2027,7 +2028,12 @@ def read_plugin_diff(repo_dir: Path, old_sha: str, new_sha: str, subpath: str) -
     entries = parse_diff_raw_z(git("diff", "--raw", "--no-renames", "-z", *scope, cwd=repo_dir, text=False).stdout)
     # The clone has no file contents yet. This fetches those of all changed files at once, not one by one later.
     git("diff", "--numstat", "--no-renames", *scope, cwd=repo_dir, text=False)
-    return PluginDiff(entries, external_targets, manifest_ref_paths, pre_reasons)
+    changed = {entry.path for entry in entries}
+    newly_used: dict[str, str] = {}
+    for ref in sorted(refs_by_commit[1] - refs_by_commit[0]):
+        listed = git("ls-tree", "-r", "-z", new_sha, "--", ref, cwd=repo_dir, text=False).stdout
+        newly_used.update({path: mode for mode, _obj_type, path in _parse_ls_tree_z(listed) if path not in changed})
+    return PluginDiff(entries, external_targets, manifest_ref_paths, pre_reasons, sorted(newly_used.items()))
 
 
 def inspect_plugin_diff(
@@ -2509,7 +2515,7 @@ def consult_reader(
 ) -> tuple[list[str], text_verdicts.Reading | None]:
     """Return the reasons that still block after the AI reader, and what it said.
 
-    It is shown every changed file. A bump with a reason that it may not lift
+    It is shown every changed file, and every old one that is in use only now. A bump with a reason that it may not lift
     waits anyway, so it never sees that one.
     """
     if not blocked or not (texts_dir or verdicts_dir):
@@ -2518,8 +2524,9 @@ def consult_reader(
         return blocked, None
     notes = [reason for reason in blocked if not isinstance(reason, UnreadText)]
     try:
-        entries = read_plugin_diff(repo_dir, old_sha, new_sha, source.path).entries
-        files = [(e.path, e.status, e.old_mode, e.new_mode) for e in entries]
+        diff = read_plugin_diff(repo_dir, old_sha, new_sha, source.path)
+        files = [(e.path, e.status, e.old_mode, e.new_mode) for e in diff.entries]
+        files += [(path, text_verdicts.NEWLY_USED, mode, mode) for path, mode in diff.newly_used]
         requests = text_verdicts.build_requests(source.name, source.repo, repo_dir, old_sha, new_sha, files, notes)
     except (CatalogError, OSError, ValueError, subprocess.CalledProcessError) as exc:
         why = text_verdicts.quoted(str(exc)) if type(exc) is ValueError else type(exc).__name__
