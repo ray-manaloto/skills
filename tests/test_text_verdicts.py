@@ -101,7 +101,7 @@ class TextVerdictTests(unittest.TestCase):
             ("one\nfiller\u3164\n", "invisible"),
             ("one\nblank\u2800\u200d\u2800\n", "invisible"),
             ("one\njoin\u034fer\n", "invisible"),
-            ("one\n" + "x" * tv.MAX_REQUEST_CHARS + "\n", "longer than"),
+            ("one\n" + "x" * tv.MAX_SECTION_CHARS + "\n", "longer than"),
             ("one\nfamily 👩\u200d👧, ünïcode, 漢字 ✔️\n", None),
         ):
             with self.subTest(text=text[:20]):
