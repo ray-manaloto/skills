@@ -703,6 +703,79 @@ class CatalogParsingTests(unittest.TestCase):
             self.assertNotIn(f"{fake_user}:{fake_pass}@", err_out)
             self.assertIn("***@", err_out)
 
+    def test_groups_split_blocked_plugins_from_clean_ones(self) -> None:
+        shas = {name: (digit * 40, digit * 39 + "f") for name, digit in (("a", "1"), ("b", "2"), ("c", "3"))}
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            apm_file = tmp_path / "apm.yml"
+            apm_file.write_text(
+                "dependencies:\n  apm:\n"
+                + "".join(f"    # {n}\n    - o/{n}#{old}\n" for n, (old, _) in shas.items()),
+                encoding="utf-8",
+            )
+            original = apm_file.read_text(encoding="utf-8")
+            sources_file = tmp_path / "sources.toml"
+            sources_file.write_text(
+                "".join(
+                    f'[[plugin]]\nname = "{n}"\nrepo = "o/{n}"\ntrack = "branch"\nbranch = "main"\n' for n in shas
+                ),
+                encoding="utf-8",
+            )
+            groups = tmp_path / "groups"
+            with (
+                mock.patch.object(cb, "resolve_plugin_ref", side_effect=lambda s: (shas[s.name][1], "main")),
+                mock.patch.object(cb, "_ensure_repo_commits", side_effect=lambda _c, _w, repo, _s: Path(repo)),
+                mock.patch.object(cb, "is_ancestor_commit", side_effect=lambda _r, old, _new: old.endswith(old[0])),
+                mock.patch.object(cb, "verify_subpath_exists", return_value=None),
+                mock.patch.object(
+                    cb, "inspect_plugin_diff", side_effect=lambda repo, *_: ["hook changed"] if repo.name == "b" else []
+                ),
+            ):
+                rc = cb.cmd_update(
+                    apm_file=apm_file,
+                    sources_file=sources_file,
+                    dry_run=True,
+                    summary_path=None,
+                    auto_merge_flag=None,
+                    title_file=None,
+                    skip_apm_crosscheck=True,
+                    groups_dir=groups,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(apm_file.read_text(encoding="utf-8"), original)
+
+            def read(group: str, name: str) -> str:
+                return (groups / group / name).read_text(encoding="utf-8")
+
+            auto = original.replace(shas["a"][0], shas["a"][1]).replace(shas["c"][0], shas["c"][1])
+            self.assertEqual(read("auto", "apm.yml"), auto)
+            self.assertEqual(read("auto", "auto-merge"), "true\n")
+            self.assertNotIn("hook changed", read("auto", "summary.md"))
+            self.assertEqual(read("review-b", "apm.yml"), original.replace(shas["b"][0], shas["b"][1]))
+            self.assertEqual(read("review-b", "auto-merge"), "false\n")
+            self.assertEqual(read("review-b", "title"), "fix(catalog): bump b\n")
+            self.assertIn("hook changed", read("review-b", "summary.md"))
+            # Groups without a bump keep the catalog, so that a stale pull request closes.
+            self.assertEqual(read("review-a", "apm.yml"), original)
+
+            # Whichever pull request merges first, the other one still merges without a conflict.
+            base = tmp_path / "base.yml"
+            base.write_text(original, encoding="utf-8")
+            merged = subprocess.run(
+                ["git", "merge-file", "-p", str(groups / "auto/apm.yml"), str(base), str(groups / "review-b/apm.yml")],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(merged.returncode, 0, merged.stdout)
+            for _, new in shas.values():
+                self.assertIn(new, merged.stdout)
+
+    def test_adjacent_pins_are_refused(self) -> None:
+        entries = cb.parse_apm_yml(f"dependencies:\n  apm:\n    - o/a#{'1' * 40}\n    - o/b#{'2' * 40}\n")
+        with self.assertRaisesRegex(cb.CatalogError, "adjacent"):
+            cb.check_pins_can_merge_separately(entries)
+
     def test_classify_commit_title(self) -> None:
         self.assertEqual(cb.classify_commit_title({"a", "b"}, {"a", "b"}, 0), "")
         self.assertEqual(
@@ -783,6 +856,87 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
         with mock.patch.object(cb, "_load_yaml_no_dupes", return_value=None):
             reasons = cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")
             self.assertTrue(any("PyYAML" in r for r in reasons), reasons)
+
+    def _inspect(self, before: dict[str, str], after: dict[str, str], subpath: str = "") -> list[str]:
+        """Commit `before`, then `after` on top, and inspect the diff. A value "-> x" is a symlink to x."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            env = {**os.environ, "HK": "0", "GIT_CONFIG_GLOBAL": "/dev/null"}
+            subprocess.run(["git", "init", "-q", "."], cwd=repo, check=True, env=env)
+            shas = []
+            for files in (before, after):
+                for name, content in files.items():
+                    path = repo / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    if content.startswith("-> "):
+                        path.symlink_to(content[3:])
+                    else:
+                        path.write_text(content, encoding="utf-8")
+                subprocess.run(["git", "add", "."], cwd=repo, check=True, env=env)
+                subprocess.run(
+                    ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x"],
+                    cwd=repo,
+                    check=True,
+                    env=env,
+                )
+                head = subprocess.run(
+                    ["git", "rev-parse", "HEAD"], cwd=repo, check=True, env=env, capture_output=True, text=True
+                )
+                shas.append(head.stdout.strip())
+            return cb.inspect_plugin_diff(repo, shas[0], shas[1], subpath)
+
+    def test_repository_only_files(self) -> None:
+        for path, content, passes in (
+            (".github/traffic/clones-dark.svg", "<svg/>", True),
+            (".github/traffic/clones.json", "{}", True),
+            (".changeset/some-change.md", '---\n"some-plugin": patch\n---\n\nText.\n', True),
+            (".out-of-scope/idea.md", "# Idea\n", True),
+            (".changeset/x.md", "---\nallowed-tools: Bash(*)\n---\n", False),
+            (".changeset/x.md", '---\n"a": patch\nhooks: {}\n---\n', False),
+            (".out-of-scope/x.md", "!`id`\n", False),
+            (".changeset/m.json", "{}", False),
+            (".github/traffic/run.sh", "id\n", False),
+            (".github/traffic/.mcp.json", "{}", False),
+            (".github/traffic/hooks/x.json", "{}", False),
+            (".github/traffic/plugin.json", "{}", False),
+            (".out-of-scope/SKILL.md", "# x\n", False),
+            (".github/workflows/ci.yml", "a: 1\n", False),
+            (".Changeset/x.md", "# x\n", False),
+            ("skills/a/.changeset/x.md", "# x\n", False),
+            ("assets/logo.svg", "<svg/>", False),
+        ):
+            with self.subTest(path=path, content=content):
+                reasons = self._inspect({"README.md": "# r\n"}, {path: content})
+                self.assertEqual(not reasons, passes, reasons)
+        self.assertTrue(self._inspect({"p/README.md": "# r\n"}, {"p/.changeset/x.md": "# x\n"}, "p"))
+
+    def test_repository_only_files_block_once_something_leads_there(self) -> None:
+        change = {".changeset/a.md": "# new\n"}
+        manifest = ".claude-plugin/plugin.json"
+        for name, content, passes in (
+            (manifest, '{"name": "a", "repository": "https://a.github.io/", "skills": ["./skills/a"]}', True),
+            (".claude-plugin/marketplace.json", '{"plugins": [{"name": "a", "source": "./"}]}', True),
+            (".agents/skills", "-> ../skills", True),
+            (manifest, '{"commands": "./.changeset/"}', False),
+            (manifest, '{"agents": ["./.changeset/a.md"]}', False),
+            (manifest, '{"outputStyles": "./.Changeset"}', False),
+            (manifest, '{"experimental": {"monitors": "${CLAUDE_PLUGIN_ROOT}/.changeset/m.json"}}', False),
+            (manifest, '{"commands": "./"}', False),
+            (manifest, '{"commands": "./.c*/"}', False),
+            (manifest, '{"commands": "./skills/../.changeset"}', False),
+            (manifest, '{"commands": }', False),
+            (".codex/config.toml", 'x = "../.changeset/a.md"\n', False),
+            (".codex/config.toml", 'x = ".changeset"\n', False),
+            ("apm.yml", "includes: [.changeset]\n", False),
+            (".github/workflows/ci.yml", "run: ls .changeset/\n", True),
+            ("package-lock.json", "{\"packages\": {\"\": {}}}", True),
+            ("commands", "-> .changeset", False),
+            ("commands/a.md", "-> ../.changeset/a.md", False),
+            ("commands/all", "-> ..", False),
+        ):
+            with self.subTest(name=name, content=content):
+                reasons = self._inspect({name: content, "skills/a/x.md": "# x\n", ".changeset/a.md": "# a\n"}, change)
+                self.assertEqual(not reasons, passes, reasons)
 
     def test_allowlist_restricts_txt_and_blocks_yaml_data_files(self) -> None:
         for rel, content in (

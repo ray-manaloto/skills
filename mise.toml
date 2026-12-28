@@ -51,7 +51,7 @@ run = "python3 scripts/apm_audit_gate.py --catalog-dir catalog-live"
 hint = "Run 'python3 scripts/apm_audit_gate.py --catalog-dir catalog-live' to inspect failing apm audit checks."
 
 [doctor.checks.catalog-bump-workflow]
-description = "catalog-bump.yml branch-ownership guard passes all 9 simulated GitHub scenarios"
+description = "publish_catalog_bump.sh branch-ownership guard passes all 10 simulated GitHub scenarios"
 timeout = "60s"
 run = "python3 scripts/check_catalog_bump_workflow.py"
 hint = "Run 'python3 scripts/check_catalog_bump_workflow.py' to see which ownership scenario failed."

@@ -51,7 +51,7 @@ local const gateSteps: Mapping<String, Step | Group> = new {
     check = "python3 scripts/apm_audit_gate.py --catalog-dir catalog-live"
   }
   ["catalog-bump-workflow"] = new Step {
-    glob = List(".github/workflows/catalog-bump.yml", "scripts/check_catalog_bump_workflow.py")
+    glob = List(".github/workflows/catalog-bump.yml", "scripts/check_catalog_bump_workflow.py", "scripts/publish_catalog_bump.sh")
     check = "python3 scripts/check_catalog_bump_workflow.py"
   }
   ["sync-workflow-uses-local-skills"] = new Step {

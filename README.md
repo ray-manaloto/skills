@@ -90,7 +90,12 @@ Per-plugin tracking modes live in [`catalog-sources.toml`](catalog-sources.toml)
 (`track = "tag"` or `track = "branch"`), separate from `sources.toml`.
 [`catalog-bump.yml`](.github/workflows/catalog-bump.yml) runs hourly using
 [`scripts/catalog_bump.py`](scripts/catalog_bump.py) (with a fail-closed diff
-guard and anti-downgrade check), and
+guard and anti-downgrade check). Bumps that pass the guard share the pull
+request on `catalog/auto`, which merges by itself. Every other plugin gets its
+own pull request on `catalog/review-<plugin>` with the label `ready-for-agent`
+and waits for a yes. The comment line above each pin lets these pull requests
+merge independently. If one falls too far behind `main` to be refreshed, the
+job fails and says which branch to delete.
 [`release.yml`](.github/workflows/release.yml) cuts semver tags through
 `semantic-release` only when catalog commits land (`chore:` commits such as
 `sync.yml` produce no release).
