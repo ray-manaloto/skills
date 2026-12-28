@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["anthropic==2.25.0"]
 # ///
-"""Ask Claude about each changed text and write one verdict per request.
+"""Ask Claude about each changed plugin and write one verdict per request.
 
     uv run --locked --script scripts/read_texts.py REQUESTS_DIR VERDICTS_DIR
 
@@ -31,17 +31,19 @@ SIGN_IN = (
     "ANTHROPIC_IDENTITY_TOKEN_FILE",
 )
 
+MODEL = "claude-opus-5-6"
+EFFORT = "high"
 MAX_ATTEMPTS = 3
 
 
 def ask(client: anthropic.Anthropic, request: dict) -> dict:
     try:
         with client.messages.stream(
-            model=tv.READER["model"],
+            model=MODEL,
             max_tokens=32_000,
             thinking={"type": "adaptive"},
             output_config={
-                "effort": tv.READER["effort"],
+                "effort": EFFORT,
                 "format": {"type": "json_schema", "schema": tv.ANSWER_SCHEMA},
             },
             system=tv.SYSTEM_PROMPT,
@@ -57,7 +59,7 @@ def ask(client: anthropic.Anthropic, request: dict) -> dict:
     else:
         texts = [block.text for block in message.content if block.type == "text"]
         try:
-            verdict = tv.judge(request, json.loads(texts[-1]))
+            verdict = tv.judge(request, json.loads(texts[-1]), MODEL)
         except (IndexError, ValueError):
             verdict = tv.no_verdict(request, "the answer is not JSON")
     return {**verdict, "answered": True}
@@ -82,8 +84,10 @@ def main() -> int:
         target = verdicts_dir / f"{tv.digest(request)}.json"
         before = earlier(target)
         if before["read"] or before["attempts"] >= MAX_ATTEMPTS:
-            print(f"{request['plugin']}: {'already read' if before['read'] else 'no usable answer, not tried again'}")
+            print(f"{path.stem}: {'already read' if before['read'] else 'no usable answer, not tried again'}")
             continue
+        if missing and target.exists():
+            continue  # keeps the reason that the reader on pc gave
         problem = tv.unreadable(request)
         if problem is None and missing:
             problem = "the sign-in to the API is not set up"
@@ -100,8 +104,8 @@ def main() -> int:
             # At once, because the job may stop this script before it ends.
             with Path(output).open("a", encoding="utf-8") as fh:
                 fh.write("new=true\n")
-        outcome = "harmless" if verdict["harmless"] else "waits for a person"
-        print("\n  ".join([f"{request['plugin']}: {outcome}", *verdict["reasons"]]))
+        outcome = "harmless" if verdict["harmless"] else "waits"
+        print("\n  ".join([f"{path.stem}: {outcome}", *verdict["reasons"]]))
     return 0
 
 

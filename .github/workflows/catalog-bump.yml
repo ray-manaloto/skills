@@ -2,9 +2,12 @@ name: Bump catalog pins
 on:
   schedule:
     - cron: "23 * * * *"
+  repository_dispatch:
+    types: [hourly-catalog-bump]
   workflow_dispatch:
 concurrency:
-  group: catalog-bump
+  # A rejected event must not replace a queued bump. 358133101 is ray-manaloto-agents[bot].
+  group: ${{ github.event_name == 'repository_dispatch' && github.event.sender.id != 358133101 && 'ignored-hourly-catalog-bump' || 'catalog-bump' }}
   cancel-in-progress: false
 permissions: {}
 defaults:
@@ -13,10 +16,13 @@ defaults:
 jobs:
   # Three jobs, so that the AI reader never shares a job with the token that
   # merges. Whatever goes wrong in the first two, `bump` then finds no verdict,
-  # and a changed text waits for a person.
+  # and that plugin waits.
   collect:
-    name: Collect changed texts
-    if: ${{ github.ref == 'refs/heads/main' }}
+    name: Collect changed plugins
+    if: >-
+      ${{ github.ref == 'refs/heads/main' &&
+          (github.event_name != 'repository_dispatch' ||
+           (github.repository == 'ray-manaloto/skills' && github.event.sender.id == 358133101)) }}
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
@@ -28,7 +34,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Write one request per plugin that only waits for a reader
+      - name: Write the requests for the AI reader
         id: texts
         env:
           GH_TOKEN: ${{ github.token }}
@@ -52,7 +58,7 @@ jobs:
           retention-days: 7
 
   read:
-    name: Read changed texts
+    name: Read changed plugins
     needs: collect
     if: ${{ needs.collect.outputs.found == 'true' }}
     runs-on: ubuntu-26.04
@@ -83,10 +89,16 @@ jobs:
           path: verdicts
           key: text-verdicts-${{ github.run_id }}
           restore-keys: text-verdicts-
-      - name: Read the texts
+      # The hourly timer on pc sends Codex's answers along with its event. They count
+      # only for a request that the job above built itself. The file is data from outside.
+      - name: Take over the answers from pc
+        id: accept
+        if: ${{ github.event_name == 'repository_dispatch' }}
+        run: python3 scripts/text_verdicts.py accept "${RUNNER_TEMP}/texts" verdicts < "${GITHUB_EVENT_PATH}"
+      - name: Read what pc did not read
         id: read
         env:
-          # IDs, not secrets. Without them every changed text waits.
+          # IDs, not secrets. Without them, only the answers from pc count.
           ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
           ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
           ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
@@ -103,7 +115,7 @@ jobs:
           timeout 14m mise exec -- uv run --locked --script scripts/read_texts.py \
             "${RUNNER_TEMP}/texts" verdicts || echo "::warning::The reader did not finish; what it did not read waits."
       - name: Keep the verdicts for the next run
-        if: ${{ steps.read.outputs.new == 'true' }}
+        if: ${{ steps.accept.outputs.new == 'true' || steps.read.outputs.new == 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: verdicts
@@ -119,8 +131,11 @@ jobs:
   bump:
     name: Bump catalog
     needs: [collect, read]
-    # Also after a failed or skipped reader: the changed texts then wait.
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    # Also after a failed or skipped reader: what it did not clear then waits.
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+          (github.event_name != 'repository_dispatch' ||
+           (github.repository == 'ray-manaloto/skills' && github.event.sender.id == 358133101)) }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
@@ -153,7 +168,7 @@ jobs:
 
       - name: Fetch the verdicts of the AI reader
         if: ${{ needs.read.result == 'success' }}
-        continue-on-error: true # Without verdicts, every changed text waits.
+        continue-on-error: true # Without verdicts, every changed plugin waits.
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: verdicts

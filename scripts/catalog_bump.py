@@ -177,19 +177,16 @@ COUNTER_WORD_RE = re.compile(r"[^0-9\s!-/:-@\[-`{-~]+")
 UNREAD_TEXT_REASON = "text that an agent can load changed and nobody has read it"
 
 
-class UnreadText(str):
-    """The one reason that the AI reader may lift.
+class ReaderMayLift(str):
+    """A reason that the AI reader may lift, because it is shown everything behind it.
 
     The type decides, never the words: upstream chooses the file names in them.
+    Every other reason means that something could not be shown or checked.
     """
 
-    path: str
 
-    @classmethod
-    def of(cls, path: str) -> UnreadText:
-        reason = cls(f"{UNREAD_TEXT_REASON}: {path}")
-        reason.path = path
-        return reason
+class UnreadText(ReaderMayLift):
+    """Nothing but changed text. The reader's request needs no note about it."""
 
 
 REPOSITORY_ONLY_ROOTS = frozenset(d.split("/")[0] for d in REPOSITORY_ONLY_FILES)
@@ -264,7 +261,7 @@ class BumpOutcome:
     status: str  # "unchanged", "bumped", "ahead-of-tag", "ahead-of-branch", "broken-subpath"
     blocked_reasons: tuple[str, ...] = ()
     error: str | None = None
-    cleared_by_reader: bool = False
+    reading: text_verdicts.Reading | None = None
 
 
 def git(
@@ -1785,6 +1782,7 @@ def evaluate_diff_entries(
     Allow-listed text blocks too, because a skill can point to any of it. These
     reasons come last, so that a shortened list still shows the others.
     """
+    hidden: list[str] = []
     reasons: list[str] = []
     unread: list[str] = []
     counters: list[str] = []
@@ -1795,9 +1793,8 @@ def evaluate_diff_entries(
         entry_reasons: list[str] = []
         is_special_mode = entry.old_mode in SPECIAL_GIT_MODES or entry.new_mode in SPECIAL_GIT_MODES
         if is_special_mode:
-            entry_reasons.append(
-                f"special git mode ({entry.old_mode}->{entry.new_mode}) in {entry.path}"
-            )
+            # What a symlink or a submodule leads to is not in the diff, so no reader sees it.
+            hidden.append(f"special git mode ({entry.old_mode}->{entry.new_mode}) in {entry.path}")
 
         matched_ext = next(
             (t for t in sorted(ext_targets) if _is_within_subpath(entry.path, t)),
@@ -1820,7 +1817,7 @@ def evaluate_diff_entries(
                 entry_reasons.append(f"plugin subpath replaced by non-directory entry: {entry.path}")
                 in_subpath = False
             elif not rel_path.startswith(prefix):
-                if not entry_reasons:
+                if not entry_reasons and not is_special_mode:
                     continue
                 in_subpath = False
             else:
@@ -1832,6 +1829,7 @@ def evaluate_diff_entries(
 
         if (
             skip_repository_only
+            and not is_special_mode
             and not entry_reasons
             and (entry.status, entry.old_mode, entry.new_mode) in ALLOWED_DIFF_STATES
             and _is_repository_only(rel_path)
@@ -1933,7 +1931,7 @@ def evaluate_diff_entries(
                     entry_reasons.append(
                         f"manifest file changed (outside docs/skill text allowlist): {entry.path}"
                     )
-            elif not entry_reasons:
+            elif not entry_reasons and not is_special_mode:
                 entry_reasons.append(
                     f"file outside docs/skill text auto-merge allowlist: {entry.path}"
                 )
@@ -1943,7 +1941,11 @@ def evaluate_diff_entries(
         # A changed text can point to a counter file, so whoever reads the text needs to see that too.
         unread.extend(counters)
         reasons.extend(_renamed_by_symlink(repo_dir, new_sha, unread))
-    return [*reasons, *(UnreadText.of(path) for path in unread)]
+    return [
+        *hidden,
+        *(ReaderMayLift(reason) for reason in reasons),
+        *(UnreadText(f"{UNREAD_TEXT_REASON}: {path}") for path in unread),
+    ]
 
 
 def _gains_words(repo_dir: Path, old_sha: str, new_sha: str, entry: DiffEntry) -> bool:
@@ -1989,51 +1991,66 @@ def _renamed_by_symlink(repo_dir: Path, commit: str, paths: list[str]) -> list[s
     return reasons
 
 
+@dataclass(frozen=True)
+class PluginDiff:
+    """Everything that changed in what a plugin installs or uses."""
+
+    entries: list[DiffEntry]
+    external_targets: set[str]
+    manifest_ref_paths: set[str]
+    unchecked: list[str]
+
+
+def read_plugin_diff(repo_dir: Path, old_sha: str, new_sha: str, subpath: str) -> PluginDiff:
+    """Diff old_sha..new_sha (scoped to subpath + external symlink/manifest targets)."""
+    external_targets: set[str] = set()
+    manifest_ref_paths: set[str] = set()
+    pre_reasons: list[str] = []
+    subpath_err = verify_subpath_exists(repo_dir, new_sha, subpath)
+    if subpath_err is not None:
+        pre_reasons.append(subpath_err)
+    for commit in (old_sha, new_sha):
+        ext, ext_reasons = _collect_symlink_targets_and_check_ancestors(repo_dir, commit, subpath)
+        external_targets.update(ext)
+        pre_reasons.extend(ext_reasons)
+        refs, ref_reasons = _collect_manifest_referenced_paths(repo_dir, commit, subpath)
+        manifest_ref_paths.update(refs)
+        pre_reasons.extend(ref_reasons)
+
+    scope = [old_sha, new_sha]
+    if subpath:
+        scope.extend(["--", *sorted({subpath, *external_targets, *manifest_ref_paths})])
+    entries = parse_diff_raw_z(git("diff", "--raw", "--no-renames", "-z", *scope, cwd=repo_dir, text=False).stdout)
+    # The clone has no file contents yet. This fetches those of all changed files at once, not one by one later.
+    git("diff", "--numstat", "--no-renames", *scope, cwd=repo_dir, text=False)
+    return PluginDiff(entries, external_targets, manifest_ref_paths, pre_reasons)
+
+
 def inspect_plugin_diff(
     repo_dir: Path,
     old_sha: str,
     new_sha: str,
     subpath: str,
 ) -> list[str]:
-    """Diff old_sha..new_sha (scoped to subpath + external symlink/manifest targets)."""
+    """Return every reason why this change must not merge unread."""
     try:
-        external_targets: set[str] = set()
-        manifest_ref_paths: set[str] = set()
-        pre_reasons: list[str] = []
-        subpath_err = verify_subpath_exists(repo_dir, new_sha, subpath)
-        if subpath_err is not None:
-            pre_reasons.append(subpath_err)
-        for commit in (old_sha, new_sha):
-            ext, ext_reasons = _collect_symlink_targets_and_check_ancestors(
-                repo_dir, commit, subpath
-            )
-            external_targets.update(ext)
-            pre_reasons.extend(ext_reasons)
-            refs, ref_reasons = _collect_manifest_referenced_paths(repo_dir, commit, subpath)
-            manifest_ref_paths.update(refs)
-            pre_reasons.extend(ref_reasons)
-
-        args = ["diff", "--raw", "--no-renames", "-z", old_sha, new_sha]
-        if subpath:
-            pathspecs = sorted({subpath, *external_targets, *manifest_ref_paths})
-            args.extend(["--", *pathspecs])
-        proc = git(*args, cwd=repo_dir, text=False)
-        entries = parse_diff_raw_z(proc.stdout)
+        diff = read_plugin_diff(repo_dir, old_sha, new_sha, subpath)
+        entries = diff.entries
         diff_reasons = evaluate_diff_entries(
             repo_dir,
             old_sha,
             new_sha,
             subpath,
             entries,
-            external_targets=external_targets,
-            manifest_ref_paths=manifest_ref_paths,
+            external_targets=diff.external_targets,
+            manifest_ref_paths=diff.manifest_ref_paths,
             skip_repository_only=(
                 not subpath
                 and any(_is_repository_only(e.path) for e in entries)
                 and not _repository_only_dirs_in_use(repo_dir, new_sha)
             ),
         )
-        return [*pre_reasons, *diff_reasons]
+        return [*diff.unchecked, *diff_reasons]
     except (CatalogError, subprocess.CalledProcessError, OSError, ValueError) as exc:
         return [f"diff guard failed closed: {exc}"]
 
@@ -2302,10 +2319,19 @@ def format_summary(
                 f"- **{s.name}** (`{s.repo}`, {tag_info}): "
                 f"[`{outcome.old_sha[:7]}...{outcome.new_sha[:7]}`]({compare})"
             )
-            if outcome.cleared_by_reader:
-                lines.append("  - Texts changed. The AI reader read them and found nothing.")
+            reading = outcome.reading
+            if reading and reading.cleared:
+                lines.append(f"  - The AI reader ({reading.by}) read every changed file and found nothing harmful.")
+                if reading.notes:
+                    lines.append("  - Odd, but harmless:")
+                    lines += [f"    - {note}" for note in reading.notes[:MAX_REASONS_PER_PLUGIN]]
+                    if len(reading.notes) > MAX_REASONS_PER_PLUGIN:
+                        lines.append(f"    - ... and {len(reading.notes) - MAX_REASONS_PER_PLUGIN} more")
             if outcome.blocked_reasons:
-                lines.append("  - **Auto-merge blocked:**")
+                if reading and reading.harmful:
+                    lines.append("  - **The AI reader found something harmful. The owner decides:**")
+                else:
+                    lines.append("  - **Not cleared by the AI reader. The lead looks at it:**")
                 shown = outcome.blocked_reasons[:MAX_REASONS_PER_PLUGIN]
                 for reason in shown:
                     lines.append(f"    - {reason}")
@@ -2320,14 +2346,14 @@ def format_summary(
         lines += [
             "",
             (
-                "**Needs review:** auto-merge is off because the fail-closed diff guard "
-                "flagged one or more changes or encountered an error."
+                "**Needs review:** auto-merge is off because neither the fail-closed diff guard "
+                "nor the AI reader cleared every change, or because of an error."
             ),
         ]
     elif bumped and auto_merge:
         lines += [
             "",
-            "All changes passed the fail-closed diff guard; auto-merge allowed.",
+            "All changes passed the fail-closed diff guard or the AI reader; auto-merge allowed.",
         ]
 
     if apm_crosscheck is not None:
@@ -2469,25 +2495,33 @@ def consult_reader(
     blocked: list[str],
     texts_dir: Path | None,
     verdicts_dir: Path | None,
-) -> list[str]:
-    """Return the reasons that still block after the AI reader, which may only lift "unread text".
+) -> tuple[list[str], text_verdicts.Reading | None]:
+    """Return the reasons that still block after the AI reader, and what it said.
 
-    A bump with any other reason waits for a person anyway, so the reader never sees it.
+    It is shown every changed file. A bump with a reason that it may not lift
+    waits anyway, so it never sees that one.
     """
-    unread = [r.path for r in blocked if isinstance(r, UnreadText)]
-    if not unread or len(unread) != len(blocked) or not (texts_dir or verdicts_dir):
-        return blocked
+    if not blocked or not (texts_dir or verdicts_dir):
+        return blocked, None
+    if not all(isinstance(reason, ReaderMayLift) for reason in blocked):
+        return blocked, None
+    notes = [reason for reason in blocked if not isinstance(reason, UnreadText)]
     try:
-        request = text_verdicts.build_request(source.name, source.repo, repo_dir, old_sha, new_sha, unread)
-    except (OSError, ValueError, subprocess.CalledProcessError):
-        return ["AI reader: no verdict, the change cannot be shown to it", *blocked]
+        entries = read_plugin_diff(repo_dir, old_sha, new_sha, source.path).entries
+        files = [(e.path, e.status, e.old_mode, e.new_mode) for e in entries]
+        requests = text_verdicts.build_requests(source.name, source.repo, repo_dir, old_sha, new_sha, files, notes)
+    except (CatalogError, OSError, ValueError, subprocess.CalledProcessError) as exc:
+        why = text_verdicts.quoted(str(exc)) if type(exc) is ValueError else type(exc).__name__
+        return [f"AI reader: no verdict, the change cannot be shown to it: {why}", *blocked], None
     if texts_dir:
         texts_dir.mkdir(parents=True, exist_ok=True)
-        (texts_dir / f"{source.name}.json").write_text(json.dumps(request), encoding="utf-8")
-    if verdicts_dir:
-        cleared, reasons = text_verdicts.apply_verdict(request, verdicts_dir)
-        return [] if cleared else [*reasons, *blocked]
-    return blocked
+        for number, request in enumerate(requests, 1):
+            target = texts_dir / f"{source.name}.{number}.json"
+            target.write_text(json.dumps(request), encoding="utf-8")
+    if not verdicts_dir:
+        return blocked, None
+    reading = text_verdicts.apply_verdicts(requests, verdicts_dir)
+    return ([] if reading.cleared else [*reading.reasons, *blocked]), reading
 
 
 def cmd_check(apm_file: Path, sources_file: Path) -> None:
@@ -2677,16 +2711,18 @@ def cmd_update(
                 extra_blocks: list[str] = []
                 if not is_ancestor_commit(repo_dir, entry.ref, resolved_sha):
                     kind = "diverged release or backport" if source.track == "tag" else "rewritten branch history"
+                    # The diff compares both versions in full, whatever lies between them.
                     extra_blocks.append(
-                        f"{source.track} {ref_label} ({resolved_sha[:7]}) is not a descendant of "
-                        f"current pin {entry.ref[:7]} ({kind})"
+                        ReaderMayLift(
+                            f"{source.track} {ref_label} ({resolved_sha[:7]}) is not a descendant of "
+                            f"current pin {entry.ref[:7]} ({kind})"
+                        )
                     )
                 blocked = [
                     *extra_blocks,
                     *inspect_plugin_diff(repo_dir, entry.ref, resolved_sha, source.path),
                 ]
-                unread = bool(blocked)
-                blocked = consult_reader(
+                blocked, reading = consult_reader(
                     source, repo_dir, entry.ref, resolved_sha, blocked, texts_dir, verdicts_dir
                 )
             except (CatalogError, subprocess.CalledProcessError, OSError, ValueError) as exc:
@@ -2717,7 +2753,7 @@ def cmd_update(
                     resolved_ref=ref_label,
                     status="bumped",
                     blocked_reasons=tuple(blocked),
-                    cleared_by_reader=unread and not blocked,
+                    reading=reading,
                 )
             )
 
@@ -2812,10 +2848,10 @@ def main() -> int:
         help="write one directory per pull request here: auto, and review-<plugin> per plugin",
     )
     update.add_argument(
-        "--texts-dir", type=Path, help="write a request for the AI reader here per plugin that only has unread text"
+        "--texts-dir", type=Path, help="write the requests for the AI reader here, one or more per plugin that needs it"
     )
     update.add_argument(
-        "--verdicts-dir", type=Path, help="lift \"unread text\" where a verdict of the AI reader here allows it"
+        "--verdicts-dir", type=Path, help="let a bump through where the verdicts of the AI reader here clear all of it"
     )
     update.add_argument("--skip-apm-crosscheck", action="store_true")
 
