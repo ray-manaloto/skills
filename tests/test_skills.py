@@ -10,11 +10,13 @@ import skills
 
 
 class ReviewFreeTests(unittest.TestCase):
-    def test_only_markdown_licenses_or_nothing_merge_without_review(self) -> None:
+    def test_only_licenses_or_nothing_merge_without_review(self) -> None:
         for changed, expected in (
             ([], True),
-            (["skills/a/SKILL.md", "skills/a/LICENSE", "skills/a/LICENSE.txt"], True),
-            (["skills/a/SKILL.md", "skills/a/run.sh"], False),
+            (["skills/a/LICENSE", "skills/a/LICENSE.txt"], True),
+            (["skills/a/SKILL.md"], False),
+            (["skills/a/LICENSE", "skills/a/references/x.md"], False),
+            (["skills/a/run.sh"], False),
         ):
             with self.subTest(changed=changed):
                 self.assertIs(skills.is_review_free(changed), expected)

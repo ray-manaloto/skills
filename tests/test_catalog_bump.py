@@ -792,6 +792,11 @@ class CatalogParsingTests(unittest.TestCase):
         )
 
 
+def _without_unread_text(reasons: list[str]) -> list[str]:
+    """The guard's reasons apart from "this text is unread", which every text change gets."""
+    return [r for r in reasons if not r.startswith(cb.UNREAD_TEXT_REASON)]
+
+
 class AncestorAndDiffGuardTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -850,7 +855,7 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             "_load_yaml_no_dupes",
             return_value={"name": "demo", "description": "Demo skill"},
         ):
-            self.assertEqual(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""), [])
+            self.assertEqual(_without_unread_text(cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")), [])
 
         # Without PyYAML, frontmatter fails closed for auto-merge.
         with mock.patch.object(cb, "_load_yaml_no_dupes", return_value=None):
@@ -885,6 +890,42 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
                 shas.append(head.stdout.strip())
             return cb.inspect_plugin_diff(repo, shas[0], shas[1], subpath)
 
+    def test_text_that_an_agent_can_load_waits_unread(self) -> None:
+        skill = self.base_skill_md
+        before = {
+            "README.md": "# r\n",
+            "LICENSE": "MIT\n",
+            "skills/demo/SKILL.md": skill,
+            "skills/demo/guide.md": "# g\n",
+            ".github/traffic/clones.json": "{}",
+        }
+        for after, waits in (
+            ({"skills/demo/SKILL.md": skill + "\nMore guidance.\n"}, True),
+            ({"skills/demo/guide.md": "# g2\n"}, True),
+            ({"agents/a.md": "# a\n"}, True),
+            ({"commands/c.md": "# c\n"}, True),
+            ({"README.md": "# r2\n"}, True),
+            ({"skills/demo/references/notes.txt": "n\n"}, True),
+            ({"skills/demo/references/data.json": "{}"}, True),
+            ({".changeset/x.md": "# x\n"}, True),
+            ({"LICENSE": "MIT 2\n"}, False),
+            ({".github/traffic/clones.json": '{"a": 1}'}, False),
+        ):
+            with (
+                self.subTest(after=after),
+                mock.patch.object(
+                    cb, "_load_yaml_no_dupes", return_value={"name": "demo", "description": "Demo skill"}
+                ),
+            ):
+                reasons = self._inspect(before, after)
+                expected = [f"{cb.UNREAD_TEXT_REASON}: {path}" for path in after] if waits else []
+                self.assertEqual(reasons, expected)
+
+    def test_unread_text_is_listed_after_the_other_reasons(self) -> None:
+        reasons = self._inspect({"README.md": "# r\n"}, {"README.md": "# r2\n", "scripts/run.sh": "id\n"})
+        self.assertIn("sensitive directory", reasons[0])
+        self.assertEqual(reasons[-1], f"{cb.UNREAD_TEXT_REASON}: README.md")
+
     def test_repository_only_files(self) -> None:
         for path, content, passes in (
             (".github/traffic/clones-dark.svg", "<svg/>", True),
@@ -907,7 +948,7 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
         ):
             with self.subTest(path=path, content=content):
                 reasons = self._inspect({"README.md": "# r\n"}, {path: content})
-                self.assertEqual(not reasons, passes, reasons)
+                self.assertEqual(not _without_unread_text(reasons), passes, reasons)
         self.assertTrue(self._inspect({"p/README.md": "# r\n"}, {"p/.changeset/x.md": "# x\n"}, "p"))
 
     def test_repository_only_files_block_once_something_leads_there(self) -> None:
@@ -936,7 +977,7 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
         ):
             with self.subTest(name=name, content=content):
                 reasons = self._inspect({name: content, "skills/a/x.md": "# x\n", ".changeset/a.md": "# a\n"}, change)
-                self.assertEqual(not reasons, passes, reasons)
+                self.assertEqual(not _without_unread_text(reasons), passes, reasons)
 
     def test_allowlist_restricts_txt_and_blocks_yaml_data_files(self) -> None:
         for rel, content in (
@@ -1296,7 +1337,7 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             },
             "sub benign plus root script",
         )
-        self.assertEqual(cb.inspect_plugin_diff(self.repo, sub_base, sub_benign, "plugin"), [])
+        self.assertEqual(_without_unread_text(cb.inspect_plugin_diff(self.repo, sub_base, sub_benign, "plugin")), [])
         self.assertTrue(cb.inspect_plugin_diff(self.repo, sub_base, sub_benign, ""))
 
         sub_bad = _commit(
@@ -1328,7 +1369,7 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             {"plugin/README.md": "# Plugin v2\n"},
             "benign plugin doc",
         )
-        self.assertEqual(cb.inspect_plugin_diff(self.repo, sym_base, sym_benign, "plugin"), [])
+        self.assertEqual(_without_unread_text(cb.inspect_plugin_diff(self.repo, sym_base, sym_benign, "plugin")), [])
 
         sym_evil = _commit(
             self.repo,
@@ -1386,7 +1427,7 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             "_load_yaml_no_dupes",
             return_value={"name": "a", "description": "helper"},
         ):
-            self.assertEqual(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""), [])
+            self.assertEqual(_without_unread_text(cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")), [])
 
     def test_blocks_extended_sensitive_filenames(self) -> None:
         for rel in (
@@ -1428,7 +1469,7 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             "ref base",
         )
         ref_benign = _commit(self.repo, {"README.md": "# v2\n"}, "ref benign")
-        self.assertEqual(cb.inspect_plugin_diff(self.repo, ref_base, ref_benign, ""), [])
+        self.assertEqual(_without_unread_text(cb.inspect_plugin_diff(self.repo, ref_base, ref_benign, "")), [])
 
         for target in ("custom/my-hooks.json", "custom/runner.py"):
             with self.subTest(target=target):
@@ -1676,7 +1717,7 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
         _git(self.repo, "checkout", "-q", "-B", "root-marker", self.base)
         marker_base = _commit(self.repo, dict(self.ROOT_MARKER_FILES), "self-referencing marketplaces")
         docs_edit = self._docs_only_edit()
-        self.assertEqual(self._inspect_with_yaml(marker_base, docs_edit, ""), [])
+        self.assertEqual(_without_unread_text(self._inspect_with_yaml(marker_base, docs_edit, "")), [])
 
         # A missing YAML parser still holds auto-merge for the same docs-only edit.
         with mock.patch.object(cb, "_load_yaml_no_dupes", return_value=None):
@@ -1695,7 +1736,7 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
         files["plugin/skills/demo/SKILL.md"] = self.base_skill_md
         marker_base = _commit(self.repo, files, "subpath plugin with marketplaces")
         docs_edit = self._docs_only_edit("plugin/")
-        self.assertEqual(self._inspect_with_yaml(marker_base, docs_edit, "plugin"), [])
+        self.assertEqual(_without_unread_text(self._inspect_with_yaml(marker_base, docs_edit, "plugin")), [])
 
     def test_root_marker_exemption_is_narrow(self) -> None:
         root_reason = "points to repository root"
@@ -1916,7 +1957,7 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             self.repo, {"skills/meta/SKILL.md": skill(benign_fm, "# Demo v2\n")}, "benign edit"
         )
         with mock.patch.object(cb, "_load_yaml_no_dupes", side_effect=fake_yaml):
-            self.assertEqual(cb.inspect_plugin_diff(self.repo, benign_base, benign_edit, ""), [])
+            self.assertEqual(_without_unread_text(cb.inspect_plugin_diff(self.repo, benign_base, benign_edit, "")), [])
 
         for fm in [k for k in parsed if k != benign_fm]:
             for prefix, subpath in (("", ""), ("plugin/", "plugin")):

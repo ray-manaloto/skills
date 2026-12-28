@@ -365,7 +365,8 @@ def cmd_check(upstream: bool) -> None:
     print(f"ok: {len(present)} skills")
 
 
-REVIEW_FREE = re.compile(r"(\.md|/LICENSE(\.txt)?)$")
+# Markdown waits too: nothing here judges what a text tells an agent to do.
+REVIEW_FREE = re.compile(r"/LICENSE(\.txt)?$")
 
 
 def cmd_update(summary: Path | None, auto_merge_flag: Path | None) -> None:
@@ -429,8 +430,8 @@ def summary_text(
     if not review_free:
         lines += [
             "",
-            "**Needs review:** files other than Markdown and license files changed, so",
-            "auto-merge is off. Check the compare links, especially scripts.",
+            "**Needs review:** files other than license files changed, so auto-merge is",
+            "off. Read the changes behind the compare links, both texts and scripts.",
         ]
     new_skills = {k: v for k, v in unlisted.items() if v}
     if new_skills:
@@ -448,7 +449,7 @@ def main() -> int:
     update.add_argument(
         "--auto-merge-flag",
         type=Path,
-        help="write true here when only Markdown and license files changed",
+        help="write true here when no files other than license files changed",
     )
     check = sub.add_parser("check")
     check.add_argument("--upstream", action="store_true", help="also rebuild from locked commits")

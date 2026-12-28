@@ -90,8 +90,10 @@ Per-plugin tracking modes live in [`catalog-sources.toml`](catalog-sources.toml)
 (`track = "tag"` or `track = "branch"`), separate from `sources.toml`.
 [`catalog-bump.yml`](.github/workflows/catalog-bump.yml) runs hourly using
 [`scripts/catalog_bump.py`](scripts/catalog_bump.py) (with a fail-closed diff
-guard and anti-downgrade check). Bumps that pass the guard share the pull
-request on `catalog/auto`, which merges by itself. Every other plugin gets its
+guard and anti-downgrade check). The guard also stops every change to text that
+an agent can load, such as a skill, because it cannot judge what a text says.
+Bumps that pass the guard share the pull request on `catalog/auto`, which
+merges by itself. Every other plugin gets its
 own pull request on `catalog/review-<plugin>` with the label `ready-for-agent`
 and waits for a yes. The comment line above each pin lets these pull requests
 merge independently. If one falls too far behind `main` to be refreshed, the
@@ -127,9 +129,9 @@ reported there, never copied. If upstream already matches `main`, an open sync
 pull request is closed.
 
 The pull request merges automatically once `CI Check` passes only when every
-changed file is Markdown or a license file, or when only the recorded upstream
-commit moved. Any other change, such as a script, turns auto-merge off, sets the
-label `ready-for-agent` and waits for a person to review the compare links.
+changed file is a license file, or when only the recorded upstream commit moved.
+Any other change, such as a skill text or a script, turns auto-merge off, sets
+the label `ready-for-agent` and waits for a person to review the compare links.
 
 `CI Check` runs `scripts/skills.py check --upstream`. It fails when:
 

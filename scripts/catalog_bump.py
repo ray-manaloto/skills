@@ -166,6 +166,8 @@ REPOSITORY_ONLY_FILES = {
     ".github/traffic/": (".json", ".png", ".svg"),
     ".out-of-scope/": (".md",),
 }
+# Nothing here judges what a text tells an agent to do, so changed text waits.
+UNREAD_TEXT_REASON = "text that an agent can load changed and nobody has read it"
 REPOSITORY_ONLY_ROOTS = frozenset(d.split("/")[0] for d in REPOSITORY_ONLY_FILES)
 REPOSITORY_ONLY_ROOT_RE = re.compile(
     "(?:" + "|".join(re.escape(r) for r in sorted(REPOSITORY_ONLY_ROOTS)) + r")(?![\w.-])"
@@ -1694,8 +1696,13 @@ def evaluate_diff_entries(
     manifest_ref_paths: set[str] | None = None,
     skip_repository_only: bool = False,
 ) -> list[str]:
-    """Return blocking reasons unless every diff entry is positively allow-listed inert text."""
+    """Return blocking reasons unless every diff entry is positively allow-listed.
+
+    Text and data that a skill could point to always block. Their reasons come last,
+    so that a shortened list still shows the others.
+    """
     reasons: list[str] = []
+    unread: list[str] = []
     prefix = f"{subpath}/" if subpath else ""
     ext_targets = external_targets or set()
     ref_paths = manifest_ref_paths or set()
@@ -1745,6 +1752,8 @@ def evaluate_diff_entries(
             and _is_repository_only(rel_path)
             and _is_inert_repository_file(repo_dir, old_sha, new_sha, entry)
         ):
+            if rel_path.lower().endswith(".md"):
+                unread.append(entry.path)
             continue
 
         is_exec_new = entry.new_mode == "100755"
@@ -1798,6 +1807,7 @@ def evaluate_diff_entries(
             parent_dirs_lower = {p.lower() for p in parts[:-1]}
             if lower_base.endswith(".md"):
                 allowlisted = True
+                unread.append(entry.path)
                 entry_reasons.extend(
                     _check_plain_text_blob(
                         repo_dir, old_sha, new_sha, entry, check_shell_injection=True
@@ -1814,6 +1824,8 @@ def evaluate_diff_entries(
                 )
             ):
                 allowlisted = True
+                if len(parts) > 1:
+                    unread.append(entry.path)
                 entry_reasons.extend(_check_plain_text_blob(repo_dir, old_sha, new_sha, entry))
             elif (
                 lower_base.endswith(".json")
@@ -1821,6 +1833,7 @@ def evaluate_diff_entries(
                 and bool(parent_dirs_lower & ALLOWED_DATA_DIRS)
             ):
                 allowlisted = True
+                unread.append(entry.path)
                 entry_reasons.extend(
                     _check_plain_text_blob(
                         repo_dir,
@@ -1843,7 +1856,7 @@ def evaluate_diff_entries(
                 )
 
         reasons.extend(entry_reasons)
-    return reasons
+    return [*reasons, *(f"{UNREAD_TEXT_REASON}: {path}" for path in unread)]
 
 
 def inspect_plugin_diff(
