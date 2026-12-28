@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import fnmatch
+import itertools
 import json
 import os
 import posixpath
@@ -154,6 +156,22 @@ BLOCKED_DATA_FILENAMES = SENSITIVE_FILENAMES | frozenset(
         "compose.yml",
         "compose.yaml",
     }
+)
+# Directories at the repository root that serve only the upstream repository, and
+# the plain data files in them. apm copies them to the machine with the rest of a
+# whole-repository plugin, but no harness loads them unless a manifest or a
+# symlink leads there (see _repository_only_dirs_in_use).
+REPOSITORY_ONLY_FILES = {
+    ".changeset/": (".md",),
+    ".github/traffic/": (".json", ".png", ".svg"),
+    ".out-of-scope/": (".md",),
+}
+REPOSITORY_ONLY_ROOTS = frozenset(d.split("/")[0] for d in REPOSITORY_ONLY_FILES)
+REPOSITORY_ONLY_ROOT_RE = re.compile(
+    "(?:" + "|".join(re.escape(r) for r in sorted(REPOSITORY_ONLY_ROOTS)) + r")(?![\w.-])"
+)
+CHANGESET_FRONTMATTER_RE = re.compile(
+    r"""\A---\n(?:(["'])[^"'\s]+\1: (?:patch|minor|major)\n)+---\n"""
 )
 ALLOWED_DIFF_STATES = frozenset(
     {
@@ -593,6 +611,17 @@ def match_catalog_entries(
             details.append(f"untracked in catalog-sources.toml: {extra}")
         raise CatalogError("catalog mismatch: " + "; ".join(details))
     return [(source, entry_map[source.key]) for source in sources]
+
+
+def check_pins_can_merge_separately(entries: list[ApmEntry]) -> None:
+    """Require a line between two pins, so that pull requests for them do not conflict."""
+    lines = sorted(e.ref_line_idx for e in entries)
+    for previous, current in itertools.pairwise(lines):
+        if current == previous + 1:
+            raise CatalogError(
+                f"apm.yml lines {previous + 1} and {current + 1}: pins on adjacent lines conflict "
+                "when separate pull requests change them; put a '# name' comment between them"
+            )
 
 
 def rewrite_apm_yml_refs(text: str, updates: dict[int, tuple[str, str]]) -> str:
@@ -1566,6 +1595,94 @@ def _collect_manifest_referenced_paths(
     return referenced, reasons
 
 
+def _is_repository_only(rel_path: str) -> bool:
+    """Return True for a plain data file in a directory that serves only the repository."""
+    base = posixpath.basename(rel_path).lower()
+    return (
+        any(
+            rel_path.startswith(directory) and base.endswith(suffixes)
+            for directory, suffixes in REPOSITORY_ONLY_FILES.items()
+        )
+        and base != "skill.md"
+        and base not in BLOCKED_DATA_FILENAMES
+        and not base.endswith(".mcp.json")
+        and not ({p.lower() for p in rel_path.split("/")[:-1]} & SENSITIVE_DIRS)
+    )
+
+
+def _names_repository_only_dir(path: str) -> bool:
+    """Return True if a path or glob, relative to the root, is or contains such a directory."""
+    first = posixpath.normpath(path).lower().split("/")[0]
+    return first in {".", ".."} or any(fnmatch.fnmatch(r, first) for r in REPOSITORY_ONLY_ROOTS)
+
+
+def _strings_except_source(obj: object) -> list[str]:
+    """Every string in a manifest, without the `source` that names the package root."""
+    if isinstance(obj, dict):
+        return [
+            s
+            for key, value in obj.items()
+            if not (key == "source" and _is_package_root_marker(value))
+            for s in (key, *_strings_except_source(value))
+        ]
+    if isinstance(obj, list):
+        return [s for value in obj for s in _strings_except_source(value)]
+    return [obj] if isinstance(obj, str) else []
+
+
+def _repository_only_dirs_in_use(repo_dir: Path, commit: str) -> bool:
+    """Return True if a symlink or a JSON, TOML or YAML file could lead a harness into these directories.
+
+    Paths compare without case, because macOS disks usually ignore it. Anything
+    unreadable counts as in use. Scripts are not searched: an approved script that
+    reads data from these directories is not noticed.
+    """
+    proc = git("ls-tree", "-r", "-z", commit, cwd=repo_dir, text=False)
+    for mode, _obj_type, path in _parse_ls_tree_z(proc.stdout):
+        lowered = path.lower()
+        if posixpath.basename(path) == "package-lock.json" and mode != "120000":
+            continue  # npm only, and its root package is named ""
+        if mode == "120000":
+            target = _read_git_blob(repo_dir, commit, path).decode("utf-8", "replace")
+            if target.startswith("/") or _names_repository_only_dir(
+                posixpath.join(posixpath.dirname(path), target)
+            ):
+                return True
+        elif lowered.endswith((".json", ".toml", ".yaml", ".yml")) and not path.startswith(
+            tuple(f"{r}/" for r in REPOSITORY_ONLY_ROOTS)
+        ):
+            raw = _read_git_blob(repo_dir, commit, path)
+            try:
+                strings = (
+                    _strings_except_source(_load_json_no_dupes(raw, path))
+                    if lowered.endswith(".json")
+                    else [raw.decode("utf-8")]
+                )
+            except (CatalogError, ValueError):
+                return True
+            for value in strings:
+                bare = PLUGIN_ROOT_VAR_RE.sub("", value).strip().lower()
+                if REPOSITORY_ONLY_ROOT_RE.search(bare):
+                    return True
+                if lowered.endswith(".json") and "\n" not in bare and _names_repository_only_dir(bare):
+                    return True
+    return False
+
+
+def _is_inert_repository_file(repo_dir: Path, old_sha: str, new_sha: str, entry: DiffEntry) -> bool:
+    """Return True unless a Markdown file carries frontmatter or syntax that a harness acts on."""
+    if not entry.path.lower().endswith(".md"):
+        return True
+    if _check_plain_text_blob(repo_dir, old_sha, new_sha, entry, check_shell_injection=True):
+        return False
+    if entry.status == "D":
+        return True
+    text = _read_git_blob(repo_dir, new_sha, entry.path).decode("utf-8")
+    return bool(CHANGESET_FRONTMATTER_RE.match(text)) or not _check_frontmatter(
+        text, entry.path, require_frontmatter=False
+    )
+
+
 def evaluate_diff_entries(
     repo_dir: Path,
     old_sha: str,
@@ -1575,6 +1692,7 @@ def evaluate_diff_entries(
     *,
     external_targets: set[str] | None = None,
     manifest_ref_paths: set[str] | None = None,
+    skip_repository_only: bool = False,
 ) -> list[str]:
     """Return blocking reasons unless every diff entry is positively allow-listed inert text."""
     reasons: list[str] = []
@@ -1618,6 +1736,15 @@ def evaluate_diff_entries(
 
         if not in_subpath:
             reasons.extend(entry_reasons)
+            continue
+
+        if (
+            skip_repository_only
+            and not entry_reasons
+            and (entry.status, entry.old_mode, entry.new_mode) in ALLOWED_DIFF_STATES
+            and _is_repository_only(rel_path)
+            and _is_inert_repository_file(repo_dir, old_sha, new_sha, entry)
+        ):
             continue
 
         is_exec_new = entry.new_mode == "100755"
@@ -1757,6 +1884,11 @@ def inspect_plugin_diff(
             entries,
             external_targets=external_targets,
             manifest_ref_paths=manifest_ref_paths,
+            skip_repository_only=(
+                not subpath
+                and any(_is_repository_only(e.path) for e in entries)
+                and not _repository_only_dirs_in_use(repo_dir, new_sha)
+            ),
         )
         return [*pre_reasons, *diff_reasons]
     except (CatalogError, subprocess.CalledProcessError, OSError, ValueError) as exc:
@@ -2190,6 +2322,7 @@ def cmd_check(apm_file: Path, sources_file: Path) -> None:
     validate_apm_yaml(apm_text)
     entries = parse_apm_yml(apm_text)
     matched = match_catalog_entries(sources, entries)
+    check_pins_can_merge_separately(entries)
     validate_local_catalog_deps(apm_file, apm_text)
     print(f"ok: {len(matched)} catalog plugins verified")
 
@@ -2198,6 +2331,39 @@ def cmd_local_skills(apm_file: Path) -> None:
     apm_text = apm_file.read_text(encoding="utf-8")
     for skill in parse_local_catalog_skills(apm_text):
         print(skill)
+
+
+def write_groups(
+    groups_dir: Path,
+    original_text: str,
+    updates: dict[int, tuple[str, str]],
+    outcomes: list[BumpOutcome],
+    line_by_name: dict[str, int],
+    crosscheck: str | None,
+) -> None:
+    """Write one directory per pull request: `auto`, and `review-<plugin>` for every plugin.
+
+    `auto` holds every bump that passed the diff guard. A bump that the guard
+    blocked goes into the group of its own plugin. A group without a bump keeps
+    the original catalog, which tells the publisher to close a stale pull request.
+    """
+
+    def write(name: str, title: str, members: list[BumpOutcome], auto: bool, note: str | None) -> None:
+        group = groups_dir / name
+        group.mkdir(parents=True)
+        lines = [line_by_name[o.source.name] for o in members if o.status == "bumped"]
+        text = rewrite_apm_yml_refs(original_text, {i: updates[i] for i in lines})
+        (group / "apm.yml").write_text(text, encoding="utf-8")
+        (group / "title").write_text(f"{title}\n", encoding="utf-8")
+        (group / "auto-merge").write_text("true\n" if auto else "false\n", encoding="utf-8")
+        (group / "summary.md").write_text(format_summary(members, auto, note), encoding="utf-8")
+
+    passed = [o for o in outcomes if o.status == "bumped" and not o.blocked_reasons]
+    write("auto", "fix(catalog): bump pinned plugins", passed, bool(passed), crosscheck)
+    for outcome in outcomes:
+        name = outcome.source.name
+        members = [outcome] if outcome.status == "bumped" and outcome.blocked_reasons else []
+        write(f"review-{name}", f"fix(catalog): bump {name}", members, False, crosscheck)
 
 
 def cmd_update(
@@ -2209,6 +2375,7 @@ def cmd_update(
     title_file: Path | None,
     skip_apm_crosscheck: bool,
     base_sources_file: Path | None = None,
+    groups_dir: Path | None = None,
 ) -> int:
     sources = load_catalog_sources(sources_file)
     old_names: set[str] | None = None
@@ -2340,6 +2507,9 @@ def cmd_update(
         title = "fix(catalog): bump pinned plugins" if bumped_count > 0 else ""
 
     crosscheck = None if (skip_apm_crosscheck or any_error) else run_apm_crosscheck(updated_text)
+    if groups_dir and not any_error:
+        line_by_name = {source.name: entry.ref_line_idx for source, entry in matched}
+        write_groups(groups_dir, original_text, updates, outcomes, line_by_name, crosscheck)
     if summary_path:
         summary_path.write_text(format_summary(outcomes, auto_merge, crosscheck), encoding="utf-8")
     if auto_merge_flag:
@@ -2402,6 +2572,11 @@ def main() -> int:
     update.add_argument("--auto-merge-flag", type=Path)
     update.add_argument("--title-file", type=Path)
     update.add_argument("--base-sources", type=Path)
+    update.add_argument(
+        "--groups-dir",
+        type=Path,
+        help="write one directory per pull request here: auto, and review-<plugin> per plugin",
+    )
     update.add_argument("--skip-apm-crosscheck", action="store_true")
 
     args = parser.parse_args()
@@ -2421,6 +2596,7 @@ def main() -> int:
             title_file=args.title_file,
             skip_apm_crosscheck=args.skip_apm_crosscheck,
             base_sources_file=args.base_sources,
+            groups_dir=args.groups_dir,
         )
     except (CatalogError, subprocess.CalledProcessError) as exc:
         detail = getattr(exc, "stderr", None)

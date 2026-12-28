@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Verify `.github/workflows/catalog-bump.yml` branch-ownership guard across 9 scenarios.
+"""Verify the branch-ownership guard of `scripts/publish_catalog_bump.sh` across 10 scenarios.
 
 Moved from unit tests to an hk/doctor gate per verification-altitude rules because it
-asserts behavior of the real repository workflow file `.github/workflows/catalog-bump.yml`.
+asserts behavior of the real publishing script that `.github/workflows/catalog-bump.yml` runs.
 All git calls pass `-c core.hooksPath=/dev/null` so global hk hooks never reject fixture pushes.
 """
 
@@ -17,6 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "catalog-bump.yml"
+SCRIPT = ROOT / "scripts" / "publish_catalog_bump.sh"
 
 
 def _git_env() -> dict[str, str]:
@@ -58,24 +59,13 @@ def _init_repo(path: Path) -> None:
     _git(path, "config", "user.email", "test@example.invalid")
 
 
-def _extract_step_script(workflow_text: str) -> str:
-    marker = "      - name: Open or refresh the catalog bump pull request\n"
-    if marker not in workflow_text:
-        raise ValueError(f"missing step marker in {WORKFLOW}")
-    after = workflow_text.split(marker, 1)[1]
-    run_body = after.split("        run: |\n", 1)[1]
-    script_lines: list[str] = []
-    for line in run_body.splitlines():
-        if line == "":
-            script_lines.append("")
-        elif line.startswith("          "):
-            script_lines.append(line[10:])
-        else:
-            break
-    script = "\n".join(script_lines)
+def _load_script() -> str:
+    if "bash scripts/publish_catalog_bump.sh" not in WORKFLOW.read_text(encoding="utf-8"):
+        raise ValueError(f"{WORKFLOW} does not run scripts/publish_catalog_bump.sh")
+    script = SCRIPT.read_text(encoding="utf-8")
     for token in ("git ls-remote --heads origin", "verify_bot_owned_tip", "createCommitOnBranch"):
         if token not in script:
-            raise ValueError(f"workflow step script missing required token: {token}")
+            raise ValueError(f"{SCRIPT} is missing required token: {token}")
     return script
 
 
@@ -109,7 +99,7 @@ def _run_case(
         compare_payload = json.dumps({"ahead_by": 0, "commits": [], "files": []})
         if existing_remote:
             _git(work, "checkout", "-q", "-b", "catalog/bump")
-            if expect in ("recover", "close_ok", "refuse_unsigned"):
+            if expect in ("recover", "close_ok", "refuse_unsigned", "refuse_conflict"):
                 (work / "catalog" / "apm.yml").write_text("v1.5\n", encoding="utf-8")
                 _git(work, "add", "--", "catalog/apm.yml")
                 _git(work, "commit", "-q", "-m", "bot bump")
@@ -173,9 +163,14 @@ def _run_case(
             existing_sha = _git(origin, "rev-parse", "refs/heads/catalog/bump")
             _git(work, "checkout", "-q", "main")
             _git(work, "branch", "-D", "catalog/bump")
+            if expect == "refuse_conflict":
+                (work / "catalog" / "apm.yml").write_text("v1.7\n", encoding="utf-8")
+                _git(work, "commit", "-q", "-m", "main moves the same pin", "--", "catalog/apm.yml")
 
-        if not clean_manifest:
-            (work / "catalog" / "apm.yml").write_text("v2\n", encoding="utf-8")
+        # The fixture manifest is not a real catalog, so stand in for its validation.
+        (work / "scripts").mkdir()
+        (work / "scripts" / "catalog_bump.py").write_text("", encoding="utf-8")
+        (runner_tmp / "apm.yml").write_text("v1\n" if clean_manifest else "v2\n", encoding="utf-8")
         (runner_tmp / "title").write_text("fix(catalog): bump pinned plugins\n", encoding="utf-8")
         (runner_tmp / "auto-merge").write_text(f"{auto_merge_val}\n", encoding="utf-8")
         (runner_tmp / "summary.md").write_text("summary\n", encoding="utf-8")
@@ -248,7 +243,7 @@ def _run_case(
             "BUMP_BRANCH": "catalog/bump",
             "APP_SLUG": "sync-app",
             "REPO_FULL_NAME": "ray-manaloto/skills",
-            "RUNNER_TEMP": str(runner_tmp),
+            "GROUP_DIR": str(runner_tmp),
         }
         proc = subprocess.run(
             ["bash", "-euo", "pipefail", "-c", step_script],
@@ -259,7 +254,7 @@ def _run_case(
             check=False,
         )
         log_text = gh_log.read_text(encoding="utf-8") if gh_log.exists() else ""
-        if expect in ("refuse", "refuse_pr", "refuse_close", "refuse_human_pr", "refuse_unsigned"):
+        if expect in ("refuse", "refuse_pr", "refuse_close", "refuse_human_pr", "refuse_unsigned", "refuse_conflict"):
             if proc.returncode == 0:
                 raise AssertionError(f"{name}: expected non-zero exit, got 0")
             expected_msg = {
@@ -267,6 +262,7 @@ def _run_case(
                 "refuse_unsigned": "Refusing to overwrite",
                 "refuse_pr": "Refusing to touch",
                 "refuse_close": "Refusing to close",
+                "refuse_conflict": "started too far behind main",
                 "refuse_human_pr": "non-bot or unexpected open PR(s) exist",
             }[expect]
             if expected_msg not in proc.stderr:
@@ -292,6 +288,8 @@ def _run_case(
             new_sha = _git(origin, "rev-parse", "refs/heads/catalog/bump")
             if expect == "ok_auto" and f"--match-head-commit {new_sha}" not in log_text:
                 raise AssertionError(f"{name}: missing --match-head-commit {new_sha}")
+            if ("--label ready-for-agent" in log_text) == (auto_merge_val == "true"):
+                raise AssertionError(f"{name}: wrong label for auto-merge={auto_merge_val}: {log_text!r}")
             if expect == "recover" and "Recovering orphaned bot-owned branch" not in proc.stdout:
                 raise AssertionError(f"{name}: missing recovery message")
             if new_sha == existing_sha:
@@ -299,8 +297,7 @@ def _run_case(
 
 
 def main() -> int:
-    workflow_text = WORKFLOW.read_text(encoding="utf-8")
-    step_script = _extract_step_script(workflow_text)
+    step_script = _load_script()
     bot_pr = json.dumps(
         [
             {
@@ -328,6 +325,7 @@ def main() -> int:
         ("unsigned_spoofed_bot_branch_refused", True, "[]", "refuse_unsigned", False, "false"),
         ("human_open_pr_refused", True, human_pr, "refuse_human_pr", False, "false"),
         ("orphan_bot_branch_recovery", True, "[]", "recover", False, "false"),
+        ("branch_too_far_behind_main", True, "[]", "refuse_conflict", False, "false"),
         ("open_pr_with_maintainer_commit", True, bot_pr, "refuse_pr", False, "false"),
         ("unchanged_open_pr_with_maintainer_commit", True, bot_pr, "refuse_close", True, "false"),
         ("unchanged_bot_pr_closes_with_lease", True, bot_pr, "close_ok", True, "false"),
