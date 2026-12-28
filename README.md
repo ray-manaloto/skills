@@ -100,6 +100,23 @@ job fails and says which branch to delete.
 `semantic-release` only when catalog commits land (`chore:` commits such as
 `sync.yml` produce no release).
 
+### The live package
+
+[`catalog-live/apm.yml`](catalog-live/apm.yml) is a second, small package. It
+holds only plugins that no other installer writes on the dotfiles-v2 machines,
+so it can be installed everywhere now, before the whole catalog can. It shares
+the `vX.Y.Z` tags of `catalog/`:
+
+```yaml
+dependencies:
+  apm:
+    - ray-manaloto/skills/catalog-live#vX.Y.Z
+```
+
+Its first plugin is the Claude Code plugin of [mise](https://github.com/jdx/mise).
+It brings a `SessionStart` hook that loads the tools and `[env]` of the current
+project before each Bash command.
+
 ## Updates
 
 [`sync.yml`](.github/workflows/sync.yml) runs daily. It resolves each
