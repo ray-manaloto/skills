@@ -207,7 +207,7 @@ ALLOWED_DIFF_STATES = frozenset(
     }
 )
 SPECIAL_GIT_MODES = frozenset({"120000", "160000"})
-SKILL_HEADER_RE = re.compile(rb"\A---[ \t]*\r?\n.*?^(?:---|\.\.\.)[ \t]*(?:\r?\n|\Z)", re.DOTALL | re.MULTILINE)
+SKILL_HEADER_RE = re.compile(rb"\A---[ \t]*\r?\n.*?^---[ \t]*(?:\r?\n|\Z)", re.DOTALL | re.MULTILINE)
 FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z_][\w-]*):(?:\s*(.*))?$")
 FORBIDDEN_FRONTMATTER_KEY_RE = re.compile(
     r"^[ \t]*(hooks|mcpservers|mcp_servers|mcp-servers|permissionmode)[ \t]*:",
@@ -1170,6 +1170,9 @@ def _check_frontmatter(
     closing_idx: int | None = None
     for idx in range(start_idx + 1, len(lines)):
         line = lines[idx]
+        if require_frontmatter and line.rstrip(" \t") == "...":
+            # Claude Code reads on to the next `---`, so a tools list could follow here.
+            return f"{path}: frontmatter delimiter '...' in SKILL.md"
         if line.rstrip(" \t") in ("---", "..."):
             closing_idx = idx
             break
@@ -2519,6 +2522,8 @@ def cmd_pin(apm_file: Path, sources_file: Path, name: str, old_sha: str, new_sha
     latest, label = resolve_plugin_ref(source)
     with tempfile.TemporaryDirectory(prefix="catalog-bump-git-") as tmp:
         repo_dir = _ensure_repo_commits({}, Path(tmp), source.repo, {old_sha, new_sha, latest})
+        if git("cat-file", "-t", new_sha, cwd=repo_dir).stdout.strip() != "commit":
+            raise CatalogError(f"{name}: {new_sha} is not a commit, perhaps an annotated tag")
         if not is_ancestor_commit(repo_dir, old_sha, new_sha):
             raise CatalogError(f"{name}: {new_sha} is not a descendant of the current pin")
         if not is_ancestor_commit(repo_dir, new_sha, latest):

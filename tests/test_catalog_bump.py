@@ -979,6 +979,7 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
         flag = "disable-model-invocation: true\n"
         path = "skills/demo/SKILL.md"
         nested = "x-extra:\n  allowed-tools: Bash\n"
+        dots = skill(flag).replace("true\n---", "true\n...")
         crlf = skill(flag, "# Demo 2\n").replace("---\n\n#", "---\r\n\n#")
         for label, before, after, waits in (
             ("same header", {path: skill(flag)}, {path: skill(flag, "# Demo 2\n")}, False),
@@ -990,6 +991,7 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             ("removed setting", {path: skill(flag)}, {path: skill("")}, True),
             ("new file", {"README.md": "# r\n"}, {path: skill(flag)}, True),
             ("unreadable header", {path: skill("x: [\n")}, {path: skill("x: [\n", "# Demo 2\n")}, True),
+            ("ends with dots", {path: dots}, {path: dots.replace("...\n", "...\nallowed-tools: Bash\n---\n")}, True),
             ("header never ends", {path: "---\nx: 1\n"}, {path: "---\nx: 1\ny\n"}, True),
             ("tools list", {path: skill("allowed-tools: Bash\n")}, {path: skill("allowed-tools: Bash\n", "2\n")}, True),
             ("nested tools list", {path: skill(nested)}, {path: skill(nested, "2\n")}, True),
@@ -1015,6 +1017,8 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
         latest = _commit(self.repo, {"README.md": "# newer\n"}, "newer")
         _git(self.repo, "checkout", "-q", "-b", "side", self.base)
         side = _commit(self.repo, {"README.md": "# side\n"}, "side")
+        _git(self.repo, "tag", "-a", "v-read", "-m", "tag", read)
+        tag_object = _git(self.repo, "rev-parse", "v-read")
         with tempfile.TemporaryDirectory() as tmp:
             apm_file, sources_file = Path(tmp) / "apm.yml", Path(tmp) / "sources.toml"
             sources_file.write_text('[[plugin]]\nname = "demo"\nrepo = "owner/demo"\ntrack = "tag"\n', encoding="utf-8")
@@ -1036,6 +1040,7 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
                 ("another current pin", (read, latest), "is pinned to"),
                 ("same commit", (self.base, self.base), "not another full commit"),
                 ("short commit", (self.base, read[:12]), "not another full commit"),
+                ("tag object", (self.base, tag_object), "is not a commit"),
                 ("not on the tracked ref", (self.base, side), "not part of the tracked"),
                 ("unknown plugin", (self.base, read, "other"), "no plugin"),
             ):
