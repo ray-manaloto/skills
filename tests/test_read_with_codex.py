@@ -91,6 +91,22 @@ class ReadWithCodexTests(unittest.TestCase):
         done = {name: "answer" in second[tv.digest(request)] for name, request in requests.items()}
         self.assertEqual(done, {"a-slow": False, "b": True, "c": True})
 
+    def test_only_one_large_plugin_is_read_in_an_hour_and_updates_go_first(self) -> None:
+        def files(plugin: str, count: int) -> dict[str, dict]:
+            return {f"{plugin}.files.{i}": {**REQUEST, "plugin": plugin, "kind": tv.ALL_FILES, "part": i} for i in range(count)}
+
+        requests = {**files("big", rc.LARGE + 2), **files("large", rc.LARGE + 1), **files("small", rc.LARGE), "z.1": REQUEST}
+        for expected in ({"z.1", *files("small", rc.LARGE), *files("large", rc.LARGE + 1)}, set(files("big", rc.LARGE + 2)), set()):
+            asked: list[dict] = []
+            with (
+                mock.patch.object(rc, "ask", side_effect=lambda request, asked=asked: asked.append(request) or CLEAN),
+                mock.patch.object(rc, "AT_ONCE", 1),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc.read_all(requests, self.answers)
+            self.assertCountEqual(asked, [requests[name] for name in expected])
+            self.assertTrue("z.1" not in expected or asked[0] == REQUEST)
+
     def test_an_unusable_answer_is_asked_for_three_times_at_most(self) -> None:
         for bad in ("no json", {"files": []}, {**CLEAN, "approved": True}, []):
             with self.subTest(bad=bad):
@@ -120,6 +136,17 @@ class ReadWithCodexTests(unittest.TestCase):
                 results[digest]["sent"] = results[digest].get("sent", 0) + 1
             seen += payload["answers"]
         self.assertEqual(sorted(seen), ["1", "1", "2", "2", "3", "3"])
+
+    def test_answers_go_before_problems_and_what_is_read_later_is_not_sent(self) -> None:
+        late = {"problem": "Codex: no time left in this hour", "later": True}
+        results = {f"p{i}": {"problem": "x" * 50} for i in range(2000)} | {"a": {"answer": CLEAN}} | {f"l{i}": late for i in range(9)}
+        with contextlib.redirect_stdout(io.StringIO()):
+            payload, sent = rc.pack(results)
+            result = rc.read("demo.1", REQUEST, self.answers, float("-inf"))
+        self.assertEqual((payload["answers"], sent[0]), ({"a": CLEAN}, "a"))
+        self.assertTrue(payload["problems"])
+        self.assertFalse({name for name in payload["problems"] if name.startswith("l")})
+        self.assertEqual(result, late)
 
     def test_an_answer_that_is_too_long_to_be_sent_does_not_count(self) -> None:
         result, _run = self.read(events({"files": [{**CLEAN["files"][0], "change": "x" * rc.MAX_PAYLOAD_BYTES}]}))

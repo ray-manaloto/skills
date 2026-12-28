@@ -189,11 +189,22 @@ class UnreadText(ReaderMayLift):
     """Nothing but changed text. The reader's request needs no note about it."""
 
 
+class HeaderRemark(ReaderMayLift):
+    """What the check of a text's header found. It depends on whether this machine has PyYAML.
+
+    So nothing that a reader's request contains may depend on it: pc and GitHub must build the same requests.
+    """
+
+
 class RootReference(str):
     """A hook or manifest names the root of the repository, so it can use every file in it."""
 
-    use: tuple[str, str, str] | None = None
 
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # Git knows this one without having it
+PROSE_EXTENSIONS = (".md", ".mdx", ".txt", ".rst")
+COMPONENT_DIRS = frozenset({"commands", "agents", "output-styles"})
+VERSIONED_MANIFESTS = frozenset({"plugin.json", "marketplace.json", "gemini-extension.json", "package.json"})
+VERSION_NUMBER_RE = re.compile(r"v?\d[\w.+-]{0,60}")
 
 REPOSITORY_ONLY_ROOTS = frozenset(d.split("/")[0] for d in REPOSITORY_ONLY_FILES)
 REPOSITORY_ONLY_ROOT_RE = re.compile(
@@ -1260,6 +1271,15 @@ def _check_plain_text_blob(
     return reasons
 
 
+def _header(raw: bytes) -> bytes:
+    """Return the header of a text, or all of the text if the header does not end."""
+    text = raw.lstrip(b"\xef\xbb\xbf \t\r\n")
+    if not text.startswith(b"---"):
+        return b""
+    found = SKILL_HEADER_RE.match(text)
+    return found[0] if found else text
+
+
 def _has_same_header(repo_dir: Path, old_sha: str, new_sha: str, path: str) -> bool:
     """Return True if a file starts with the same header at both commits.
 
@@ -1322,6 +1342,11 @@ def _parse_ls_tree_z(data: bytes) -> list[tuple[str, str, str]]:
         path = path_b.decode("utf-8")
         items.append((meta[0], meta[1], path))
     return items
+
+
+def _same(path: str) -> str:
+    """Fold what macOS disks ignore: case and the way accents are written."""
+    return unicodedata.normalize("NFC", path).lower()
 
 
 def _is_within_subpath(path: str, subpath: str) -> bool:
@@ -1556,34 +1581,13 @@ def _strip_package_root_markers(config_obj: object, rel_path: str) -> object:
     return {**config_obj, "plugins": stripped}
 
 
-def _uses(config: str, key: str, value: object) -> list[tuple[str, tuple[str, str, str]]]:
-    """Return each string in `value` with what tells whether it is used in the same way as before.
-
-    In a plain list of paths that is the string alone. In a hook or a server it is all of the value: `echo x.sh`
-    and `bash x.sh` name the same file, but only one runs it.
-    """
-    if all(isinstance(item, str) for item in (value if isinstance(value, list) else [value])):
-        return [(text, (config, key, text)) for text in _iter_strings(value)]
-    whole = json.dumps(value, sort_keys=True)
-    return [(text, (config, key, whole)) for text in _iter_strings(value)]
-
-
-def _marketplace_uses(config: str, obj: dict) -> list[tuple[str, tuple[str, str, str]]]:
-    """Look at each field by itself, so that a new version number does not make every plugin look new."""
-    fields = [(key, value) for key, value in obj.items() if key != "plugins"]
-    plugins = obj.get("plugins")
-    for plugin in plugins if isinstance(plugins, list) else [plugins]:
-        fields += [(f"plugins.{key}", value) for key, value in plugin.items()] if isinstance(plugin, dict) else [("plugins", plugin)]
-    return [use for key, value in fields for use in _uses(config, key, value)]
-
-
 def _collect_manifest_referenced_paths(
     repo_dir: Path,
     commit: str,
     subpath: str,
-) -> tuple[dict[str, set[tuple[str, str, str]]], list[str]]:
-    """Collect repo-relative paths named by manifests, hook configs, and MCP/LSP configs, each with its uses."""
-    referenced: dict[str, set[tuple[str, str, str]]] = {}
+) -> tuple[set[str], list[str]]:
+    """Collect repo-relative paths named by manifests, hook configs, and MCP/LSP configs."""
+    referenced: set[str] = set()
     reasons: list[str] = []
     args = ["ls-tree", "-r", "-z", commit]
     if subpath:
@@ -1605,9 +1609,9 @@ def _collect_manifest_referenced_paths(
         if obj_type == "blob" and mode != "120000":
             blobs[path] = (mode, obj_type)
 
-    def _record_candidates(uses: list[tuple[str, tuple[str, str, str]]], base_dirs: list[str]) -> list[str]:
+    def _record_candidates(raw_values: list[str], base_dirs: list[str]) -> list[str]:
         found_json: list[str] = []
-        for text, use in uses:
+        for text in raw_values:
             cands, cand_reasons = _extract_candidate_paths(text, base_dirs)
             for cand in cands:
                 reasons.extend(
@@ -1615,10 +1619,7 @@ def _collect_manifest_referenced_paths(
                 )
                 if cand.lower().endswith(".json"):
                     found_json.append(cand)
-                referenced.setdefault(cand, set()).add(use)
-            for reason in cand_reasons:
-                if isinstance(reason, RootReference):
-                    reason.use = use
+            referenced.update(cands)
             reasons.extend(cand_reasons)
         return found_json
 
@@ -1653,7 +1654,7 @@ def _collect_manifest_referenced_paths(
             for key in sorted(MANIFEST_PATH_REF_KEYS):
                 if key not in config_obj:
                     continue
-                found_jsons = _record_candidates(_uses(path, key, config_obj[key]), base_dirs)
+                found_jsons = _record_candidates(_iter_strings(config_obj[key]), base_dirs)
                 for jpath in found_jsons:
                     if jpath not in visited_config_jsons:
                         pending_config_jsons.append(jpath)
@@ -1664,9 +1665,7 @@ def _collect_manifest_referenced_paths(
             else:
                 rel_path = path
             scanned_obj = _strip_package_root_markers(config_obj, rel_path)
-            is_marketplace = rel_path in MARKETPLACE_MANIFEST_PATHS and isinstance(scanned_obj, dict)
-            uses = _marketplace_uses(path, scanned_obj) if is_marketplace else _uses(path, "", scanned_obj)
-            found_jsons = _record_candidates(uses, base_dirs)
+            found_jsons = _record_candidates(_iter_strings(scanned_obj), base_dirs)
             for jpath in found_jsons:
                 if jpath not in visited_config_jsons:
                     pending_config_jsons.append(jpath)
@@ -1699,7 +1698,7 @@ def _collect_manifest_referenced_paths(
             continue
         config_dir = posixpath.dirname(jpath)
         base_dirs = list(dict.fromkeys([subpath, config_dir]))
-        for next_json in _record_candidates(_uses(jpath, "", config_obj), base_dirs):
+        for next_json in _record_candidates(_iter_strings(config_obj), base_dirs):
             if next_json not in visited_config_jsons:
                 pending_config_jsons.append(next_json)
 
@@ -1793,9 +1792,10 @@ def _is_inert_repository_file(repo_dir: Path, old_sha: str, new_sha: str, entry:
         return False
     if entry.status == "D":
         return True
-    text = _read_git_blob(repo_dir, new_sha, entry.path).decode("utf-8")
-    return bool(CHANGESET_FRONTMATTER_RE.match(text)) or not _check_frontmatter(
-        text, entry.path, require_frontmatter=False
+    raw = _read_git_blob(repo_dir, new_sha, entry.path)
+    text = raw.decode("utf-8")
+    return bool(CHANGESET_FRONTMATTER_RE.match(text)) or not (
+        _header(raw) or _check_frontmatter(text, entry.path, require_frontmatter=False)
     )
 
 
@@ -1830,14 +1830,14 @@ def evaluate_diff_entries(
             hidden.append(f"special git mode ({entry.old_mode}->{entry.new_mode}) in {entry.path}")
 
         matched_ext = next(
-            (t for t in sorted(ext_targets) if _is_within_subpath(entry.path, t)),
+            (t for t in sorted(ext_targets) if _is_within_subpath(_same(entry.path), _same(t))),
             None,
         )
         if matched_ext is not None:
             entry_reasons.append(f"external symlink target {matched_ext!r} modified: {entry.path}")
 
         matched_ref = next(
-            (r for r in sorted(ref_paths) if _is_within_subpath(entry.path, r)),
+            (r for r in sorted(ref_paths) if _is_within_subpath(_same(entry.path), _same(r))),
             None,
         )
         if matched_ref is not None:
@@ -1901,13 +1901,15 @@ def evaluate_diff_entries(
 
         if lower_base == "skill.md":
             entry_reasons.extend(
-                _check_markdown_frontmatter_change(
+                HeaderRemark(remark)
+                for remark in _check_markdown_frontmatter_change(
                     repo_dir, old_sha, new_sha, entry, require_frontmatter=True
                 )
             )
         elif lower_base.endswith(".md"):
             entry_reasons.extend(
-                _check_markdown_frontmatter_change(
+                HeaderRemark(remark)
+                for remark in _check_markdown_frontmatter_change(
                     repo_dir, old_sha, new_sha, entry, require_frontmatter=False
                 )
             )
@@ -1964,7 +1966,7 @@ def evaluate_diff_entries(
                     entry_reasons.append(
                         f"manifest file changed (outside docs/skill text allowlist): {entry.path}"
                     )
-            elif not entry_reasons and not is_special_mode:
+            elif all(isinstance(r, HeaderRemark) for r in entry_reasons) and not is_special_mode:
                 entry_reasons.append(
                     f"file outside docs/skill text auto-merge allowlist: {entry.path}"
                 )
@@ -1980,7 +1982,7 @@ def evaluate_diff_entries(
     return [
         *hidden,
         *linked,
-        *(ReaderMayLift(reason) for reason in reasons),
+        *(reason if isinstance(reason, ReaderMayLift) else ReaderMayLift(reason) for reason in reasons),
         *(UnreadText(f"{UNREAD_TEXT_REASON}: {path}") for path in unread),
     ]
 
@@ -2003,37 +2005,23 @@ def _names_through_symlinks(repo_dir: Path, commit: str, paths: list[str]) -> li
     The checks go by a file's own name, so the reader is told every other one.
     """
 
-    def same(path: str) -> str:  # macOS disks ignore case and the way accents are written
-        return unicodedata.normalize("NFC", path).lower()
-
     links = []
     for mode, _obj_type, link in _parse_ls_tree_z(git("ls-tree", "-r", "-z", commit, cwd=repo_dir, text=False).stdout):
         if mode == "120000":
             target = _read_git_blob(repo_dir, commit, link).decode("utf-8", "surrogateescape")
             resolved = posixpath.normpath(posixpath.join(posixpath.dirname(link), target))
-            links.append((same(link), "" if resolved == "." else same(resolved)))
+            links.append((_same(link), "" if resolved == "." else _same(resolved)))
     if any(_is_within_subpath(target, link) for _link, target in links for link, _target in links):
         # Where a chain of links ends is not worked out, so no reader can be told.
         return [f"a symlink leads to another one, so how this file is loaded was not checked: {path}" for path in paths]
     reasons: list[str] = []
     for path in paths:
         for link, target in links:
-            if not _is_within_subpath(same(path), target):
+            if not _is_within_subpath(_same(path), target):
                 continue
-            shown = posixpath.join(link, same(path)[len(target) :].lstrip("/")).rstrip("/")
+            shown = posixpath.join(link, _same(path)[len(target) :].lstrip("/")).rstrip("/")
             reasons.append(ReaderMayLift(f"a symlink leads to a changed file, so {path} is also loaded as {shown}"))
     return reasons
-
-
-def _used_differently(old: dict[str, set[tuple[str, str, str]]], new: dict[str, set[tuple[str, str, str]]]) -> set[str]:
-    """Return the paths that a hook or manifest names only now, or in another way than before."""
-    found = {path for path, uses in new.items() if uses - old.get(path, set())}
-    configs = {config for uses in new.values() for config, _key, _value in uses}
-    while started := {config for config in configs if any(_is_within_subpath(config, path) for path in found)}:
-        # An old hook file that is in use only now starts everything that it names.
-        configs -= started
-        found |= {path for path, uses in new.items() if any(config in started for config, _key, _value in uses)}
-    return found
 
 
 @dataclass(frozen=True)
@@ -2044,7 +2032,7 @@ class PluginDiff:
     external_targets: set[str]
     manifest_ref_paths: set[str]
     unchecked: list[str]
-    newly_used: list[tuple[str, str]]  # path and mode of old files that a hook or manifest may run only now
+    plugin_files: list[str]  # all that the plugin has after the change
 
 
 def read_plugin_diff(repo_dir: Path, old_sha: str, new_sha: str, subpath: str) -> PluginDiff:
@@ -2055,34 +2043,107 @@ def read_plugin_diff(repo_dir: Path, old_sha: str, new_sha: str, subpath: str) -
     subpath_err = verify_subpath_exists(repo_dir, new_sha, subpath)
     if subpath_err is not None:
         pre_reasons.append(subpath_err)
-    refs_by_commit: list[dict[str, set[tuple[str, str, str]]]] = []
-    old_roots: set[tuple[str, str, str] | None] = set()
+    files: dict[str, list[str]] = {}
     for commit in (old_sha, new_sha):
         ext, ext_reasons = _collect_symlink_targets_and_check_ancestors(repo_dir, commit, subpath)
         external_targets.update(ext)
         pre_reasons.extend(ext_reasons)
         refs, ref_reasons = _collect_manifest_referenced_paths(repo_dir, commit, subpath)
-        refs_by_commit.append(refs)
         manifest_ref_paths.update(refs)
-        if commit == old_sha:
-            old_roots = {reason.use for reason in ref_reasons if isinstance(reason, RootReference)}
-        for reason in ref_reasons:
-            # In a whole repository the diff has every change below the root. A new use of it can start old files too.
-            known = not subpath and isinstance(reason, RootReference) and reason.use in old_roots
-            pre_reasons.append(ReaderMayLift(reason) if known else reason)
+        # In a whole repository the reader sees everything below the root.
+        pre_reasons.extend(
+            ReaderMayLift(reason) if isinstance(reason, RootReference) and not subpath else reason for reason in ref_reasons
+        )
+        listed = git("ls-tree", "-r", "-z", commit, cwd=repo_dir, text=False).stdout
+        files[commit] = [path for _mode, _obj_type, path in _parse_ls_tree_z(listed)]
 
     scope = [old_sha, new_sha]
     if subpath:
-        scope.extend(["--", *sorted({subpath, *external_targets, *manifest_ref_paths})])
+        outside = [_same(path) for path in external_targets | manifest_ref_paths]
+        for commit, paths in files.items():
+            files[commit] = [
+                path for path in paths
+                if _is_within_subpath(path, subpath) or any(_is_within_subpath(_same(path), used) for used in outside)
+            ]
+        scope.extend(["--", *sorted({subpath, *external_targets, *manifest_ref_paths, *files[old_sha], *files[new_sha]})])
     entries = parse_diff_raw_z(git("diff", "--raw", "--no-renames", "-z", *scope, cwd=repo_dir, text=False).stdout)
     # The clone has no file contents yet. This fetches those of all changed files at once, not one by one later.
     git("diff", "--numstat", "--no-renames", *scope, cwd=repo_dir, text=False)
-    changed = {entry.path for entry in entries}
-    newly_used: dict[str, str] = {}
-    for ref in sorted(_used_differently(*refs_by_commit)):
-        listed = git("ls-tree", "-r", "-z", new_sha, "--", ref, cwd=repo_dir, text=False).stdout
-        newly_used.update({path: mode for mode, _obj_type, path in _parse_ls_tree_z(listed) if path not in changed})
-    return PluginDiff(entries, external_targets, manifest_ref_paths, pre_reasons, sorted(newly_used.items()))
+    return PluginDiff(entries, external_targets, manifest_ref_paths, pre_reasons, files[new_sha])
+
+
+def _only_version_changed(repo_dir: Path, old_sha: str, new_sha: str, entry: DiffEntry) -> bool:
+    """Return True if nothing but plain version numbers changed in a manifest."""
+    if (entry.status, entry.old_mode, entry.new_mode) != ("M", "100644", "100644"):
+        return False
+    if posixpath.basename(entry.path).lower() not in VERSIONED_MANIFESTS:
+        return False
+
+    def without_version(obj: object) -> object:
+        if not isinstance(obj, dict) or not isinstance(obj.get("version"), str) or not VERSION_NUMBER_RE.fullmatch(obj["version"]):
+            return obj
+        return {**obj, "version": ""}
+
+    texts = []
+    for commit in (old_sha, new_sha):
+        try:
+            obj = without_version(_load_json_no_dupes(_read_git_blob(repo_dir, commit, entry.path), entry.path))
+        except (CatalogError, ValueError, RecursionError):
+            return False
+        if isinstance(obj, dict):
+            if "metadata" in obj:
+                obj["metadata"] = without_version(obj["metadata"])
+            if isinstance(obj.get("plugins"), list):
+                obj["plugins"] = [without_version(plugin) for plugin in obj["plugins"]]
+        texts.append(json.dumps(obj))
+    return texts[0] == texts[1]
+
+
+def _evaluate(repo_dir: Path, old_sha: str, new_sha: str, subpath: str, diff: PluginDiff, entries: list[DiffEntry]) -> list[str]:
+    return evaluate_diff_entries(
+        repo_dir,
+        old_sha,
+        new_sha,
+        subpath,
+        entries,
+        external_targets=diff.external_targets,
+        manifest_ref_paths=diff.manifest_ref_paths,
+        skip_repository_only=(
+            not subpath
+            and any(_is_repository_only(e.path) for e in entries)
+            and not _repository_only_dirs_in_use(repo_dir, new_sha)
+        ),
+    )
+
+
+def can_start_old_files(repo_dir: Path, old_sha: str, new_sha: str, subpath: str, diff: PluginDiff) -> bool:
+    """Return whether this change may start or load a file that did not change itself.
+
+    Which one is not worked out, because every wrong guess would hide a file from the reader. Only a change of plain
+    prose cannot, and a new version number.
+    """
+    entries = [entry for entry in diff.entries if not _only_version_changed(repo_dir, old_sha, new_sha, entry)]
+    reasons = _evaluate(repo_dir, old_sha, new_sha, subpath, diff, entries)
+    if not all(isinstance(reason, (UnreadText, HeaderRemark)) for reason in reasons):
+        return True
+    for entry in entries:
+        rel_path = entry.path[len(subpath) :].lstrip("/")
+        name = posixpath.basename(rel_path).lower()
+        if not subpath and _is_repository_only(rel_path):
+            continue  # Checked above: no harness is led there.
+        if not name.endswith(PROSE_EXTENSIONS) and name not in ALLOWED_EXTENSIONLESS_TEXT_FILES:
+            return True
+        # A new skill, command, agent or output style can come with old files that nothing used before.
+        if entry.status == "A" and (name == "skill.md" or COMPONENT_DIRS & set(_same(rel_path).split("/")[:-1])):
+            return True
+        # A header can name hooks, tools and other files.
+        old, new = (
+            b"" if entry.status == gone else _header(_read_git_blob(repo_dir, commit, entry.path))
+            for commit, gone in ((old_sha, "A"), (new_sha, "D"))
+        )
+        if old != new and new:
+            return True
+    return False
 
 
 def inspect_plugin_diff(
@@ -2094,21 +2155,7 @@ def inspect_plugin_diff(
     """Return every reason why this change must not merge unread."""
     try:
         diff = read_plugin_diff(repo_dir, old_sha, new_sha, subpath)
-        entries = diff.entries
-        diff_reasons = evaluate_diff_entries(
-            repo_dir,
-            old_sha,
-            new_sha,
-            subpath,
-            entries,
-            external_targets=diff.external_targets,
-            manifest_ref_paths=diff.manifest_ref_paths,
-            skip_repository_only=(
-                not subpath
-                and any(_is_repository_only(e.path) for e in entries)
-                and not _repository_only_dirs_in_use(repo_dir, new_sha)
-            ),
-        )
+        diff_reasons = _evaluate(repo_dir, old_sha, new_sha, subpath, diff, diff.entries)
         return [*diff.unchecked, *diff_reasons]
     # Upstream JSON that is nested deeply enough raises RecursionError.
     except (CatalogError, subprocess.CalledProcessError, OSError, ValueError, RecursionError) as exc:
@@ -2564,26 +2611,32 @@ def consult_reader(
 ) -> tuple[list[str], text_verdicts.Reading | None]:
     """Return the reasons that still block after the AI reader, and what it said.
 
-    It is shown every changed file, and every old one that is in use only now. A bump with a reason that it may not lift
-    waits anyway, so it never sees that one.
+    It is shown every changed file, and the whole plugin if the change can start or load anything. A bump with a reason
+    that it may not lift waits anyway, so it never sees that one.
     """
     if not blocked or not (texts_dir or verdicts_dir):
         return blocked, None
     if not all(isinstance(reason, ReaderMayLift) for reason in blocked):
         return blocked, None
-    notes = [reason for reason in blocked if not isinstance(reason, UnreadText)]
+    notes = [reason for reason in blocked if not isinstance(reason, (UnreadText, HeaderRemark))]
     try:
         diff = read_plugin_diff(repo_dir, old_sha, new_sha, source.path)
         files = [(e.path, e.status, e.old_mode, e.new_mode) for e in diff.entries]
-        files += [(path, text_verdicts.NEWLY_USED, mode, mode) for path, mode in diff.newly_used]
-        requests = text_verdicts.build_requests(source.name, source.repo, repo_dir, old_sha, new_sha, files, notes)
-    except (CatalogError, OSError, ValueError, subprocess.CalledProcessError) as exc:
+        plugin_files = diff.plugin_files if can_start_old_files(repo_dir, old_sha, new_sha, source.path, diff) else []
+        # The clone has no file contents, and Git would fetch them one by one.
+        for i in range(0, len(plugin_files), 500):
+            git("diff", "--numstat", EMPTY_TREE, new_sha, "--", *plugin_files[i : i + 500], cwd=repo_dir, text=False)
+        requests = text_verdicts.build_requests(
+            source.name, source.repo, repo_dir, old_sha, new_sha, files, notes, plugin_files
+        )
+    except (CatalogError, OSError, ValueError, RecursionError, subprocess.CalledProcessError) as exc:
         why = text_verdicts.quoted(str(exc)) if type(exc) is ValueError else type(exc).__name__
         return [f"AI reader: no verdict, the change cannot be shown to it: {why}", *blocked], None
     if texts_dir:
         texts_dir.mkdir(parents=True, exist_ok=True)
         for number, request in enumerate(requests, 1):
-            target = texts_dir / f"{source.name}.{number}.json"
+            kind = "files." if "kind" in request else ""
+            target = texts_dir / f"{source.name}.{kind}{number}.json"
             target.write_text(json.dumps(request), encoding="utf-8")
     if not verdicts_dir:
         return blocked, None

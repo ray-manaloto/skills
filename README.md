@@ -109,29 +109,38 @@ job fails and says which branch to delete.
 
 ### The AI reader
 
-An AI reads every changed file of a plugin, and every old one that a hook or
-manifest starts to use, and says whether the update may be
-installed without a person reading it. It sees each file in full. A
-very long one comes in sections that overlap. The prompt, the answer's schema and
-the checks are in [`scripts/text_verdicts.py`](scripts/text_verdicts.py).
+An AI reads every changed file of a plugin and says whether the update may be
+installed without a person reading it. If anything but plain prose or a version
+number changed, it also reads all files of the plugin as they will be installed,
+because a hook, a script or a manifest can start files that did not change
+themselves. Which ones is not worked out: a wrong guess would hide a file. The
+reader sees each file in full. A very long one comes in sections that overlap.
+The prompt, the answer's schema and the checks are in
+[`scripts/text_verdicts.py`](scripts/text_verdicts.py).
 
 - **Harmless:** the update merges by itself. Odd points are quoted in the pull request.
 - **Harmful:** the pull request quotes why and waits for the owner.
 - **No clear answer:** the pull request says why and waits for the lead. That covers
   an error, a timeout, no allowance, an incomplete answer, and anything that cannot
-  be shown: new or changed pictures and other binary files, links, submodules,
+  be shown: binary files, new or changed links, submodules,
   files that a link reaches through another link, invisible characters in a new
-  line, a line of over 150,000 characters, or
-  a change that needs more than 40 requests.
+  line, a new line of over 150,000 characters, a change that needs more than 40
+  requests, or a plugin with more than 24 million characters. Pictures, and
+  sounds and fonts that did not change, are only named to the reader.
 
 Longer updates are split between their files, and every part must be cleared. A
-verdict counts only for the exact same plugin, commits and files, so a newer pin
-is read again. What a plugin says about itself is data for the reader.
+verdict on a change counts only for the exact same plugin, commits and files. A
+verdict on a group of installed files counts until one of them changes, so only
+the first reading of a large plugin is long. The workflow on `main` keeps the
+verdicts, and an answer from pc counts only once that job has judged it. If they
+are lost, or the rule for what is harmful changes, everything is read again. What
+a plugin says about itself is data for the reader.
 
 Two readers can answer, and the job judges both the same way:
 
 - [`scripts/read_with_codex.py`](scripts/read_with_codex.py) runs Codex on pc, on
-  the subscription and without a usable tool. The hourly timer of dotfiles-v2 sends
+  the subscription and without a usable tool. In one hour it reads at most one
+  large plugin for the first time. The hourly timer of dotfiles-v2 sends
   the answers in the `client_payload` of its `hourly-catalog-bump` event. Only
   events from `ray-manaloto-agents[bot]` count.
 - [`scripts/read_texts.py`](scripts/read_texts.py) asks the Claude API in a job of

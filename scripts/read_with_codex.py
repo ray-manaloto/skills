@@ -31,6 +31,8 @@ TIMEOUT_S = 300
 # The next event is due after an hour. What is not read by then goes on in the next one.
 READING_TIME_S = 1200
 AT_ONCE = 4
+# The first reading of a large plugin takes most of an hour's allowance, so only one is read at a time.
+LARGE = 10
 MAX_ATTEMPTS = 3
 # GitHub takes 65,535 characters of client_payload. What does not fit goes with a later event.
 MAX_PAYLOAD_BYTES = 60_000
@@ -133,7 +135,7 @@ def read(name: str, request: dict, answers_dir: Path, deadline: float = float("i
     if problem := tv.unreadable(request):
         stored = {**stored, "problem": problem}
     elif attempts < MAX_ATTEMPTS and time.monotonic() > deadline:
-        stored = {**stored, "problem": stored.get("problem", "Codex: no time left in this hour")}
+        stored = stored if "problem" in stored else {"problem": "Codex: no time left in this hour", "later": True}
     elif attempts < MAX_ATTEMPTS:
         try:
             stored = {"answer": ask(request)}
@@ -147,17 +149,28 @@ def read(name: str, request: dict, answers_dir: Path, deadline: float = float("i
     return stored
 
 
-def read_all(requests: dict[str, dict], answers_dir: Path) -> dict[str, dict]:
-    """Read several requests at once. Those that Codex failed on before go last, so they hold up nothing else."""
+def read_all(requests: dict[str, dict], answers_dir: Path, start: float | None = None) -> dict[str, dict]:
+    """Read several requests at once. Those that Codex failed on before go last, so they hold up nothing else.
+
+    The hour's time counts from `start`, so slow downloads leave less time for reading and the timer kills nothing.
+    """
 
     def failures(name: str) -> tuple[int, str]:
         stored = load(answers_dir / f"{tv.digest(requests[name])}.json")
         return stored.get("outages", 0) + stored.get("attempts", 0), name
 
-    deadline = time.monotonic() + READING_TIME_S
-    names = sorted(requests, key=failures)
+    unread: dict[str, list[str]] = {}
+    for name, request in requests.items():
+        if "kind" in request and "answer" not in load(answers_dir / f"{tv.digest(request)}.json"):
+            unread.setdefault(request["plugin"], []).append(name)
+    large = sorted((names for names in unread.values() if len(names) > LARGE), key=lambda names: (len(names), names))
+    later = {name for names in large[1:] for name in names}
+    deadline = (time.monotonic() if start is None else start) + READING_TIME_S
+    names = sorted(requests, key=lambda name: ("kind" in requests[name], failures(name)))
     with ThreadPoolExecutor(AT_ONCE) as pool:
-        found = pool.map(lambda name: read(name, requests[name], answers_dir, deadline), names)
+        found = pool.map(
+            lambda name: read(name, requests[name], answers_dir, float("-inf") if name in later else deadline), names
+        )
         return {tv.digest(requests[name]): result for name, result in zip(names, found, strict=True)}
 
 
@@ -170,10 +183,16 @@ def pack(results: dict[str, dict]) -> tuple[dict, list[str]]:
 
     Those that were sent least often go first, so every answer gets its turn.
     GitHub keeps each verdict, so the parts of one plugin can arrive in different hours.
+    What is only read later is not mentioned: a first reading has hundreds of such parts.
     """
+    results = {digest: result for digest, result in results.items() if not result.get("later")}
     payload: dict = {"by": f"Codex, {MODEL}", "answers": {}, "problems": {}}
     sent = []
-    for digest, result in sorted(results.items(), key=lambda item: (item[1].get("sent", 0), size(item[1]), item[0])):
+
+    def turn(item: tuple[str, dict]) -> tuple:
+        return item[1].get("sent", 0), "answer" not in item[1], size(item[1]), item[0]
+
+    for digest, result in sorted(results.items(), key=turn):
         kind, value = ("answers", result["answer"]) if "answer" in result else ("problems", result["problem"])
         grown = {**payload, kind: {**payload[kind], digest: value}}
         if size(grown) > MAX_PAYLOAD_BYTES:
@@ -189,6 +208,7 @@ def main() -> int:
     if len(sys.argv) != 2:
         print(__doc__, file=sys.stderr)
         return 2
+    start = time.monotonic()
     state = Path(sys.argv[1])
     answers_dir = state / "answers"
     answers_dir.mkdir(parents=True, exist_ok=True)
@@ -196,7 +216,7 @@ def main() -> int:
         requests_dir = Path(tmp)
         collect(requests_dir)
         requests = {path.stem: json.loads(path.read_text(encoding="utf-8")) for path in requests_dir.glob("*.json")}
-    results = read_all(requests, answers_dir)
+    results = read_all(requests, answers_dir, start)
     payload, sent = pack(results)
     (state / "payload.json").write_text(json.dumps(payload), encoding="utf-8")
     for digest in sent:
