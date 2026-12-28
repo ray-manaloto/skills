@@ -908,7 +908,7 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             ({"skills/demo/references/notes.txt": "n\n"}, True),
             ({"skills/demo/references/data.json": "{}"}, True),
             ({".changeset/x.md": "# x\n"}, True),
-            ({"LICENSE": "MIT 2\n"}, False),
+            ({"LICENSE": "MIT 2\n"}, True),
             ({".github/traffic/clones.json": '{"a": 1}'}, False),
         ):
             with (
@@ -936,6 +936,7 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             (".changeset/x.md", '---\n"a": patch\nhooks: {}\n---\n', False),
             (".out-of-scope/x.md", "!`id`\n", False),
             (".changeset/m.json", "{}", False),
+            (".github/traffic/clones.json", "Read this.\n", False),
             (".github/traffic/run.sh", "id\n", False),
             (".github/traffic/.mcp.json", "{}", False),
             (".github/traffic/hooks/x.json", "{}", False),
@@ -949,7 +950,8 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             with self.subTest(path=path, content=content):
                 reasons = self._inspect({"README.md": "# r\n"}, {path: content})
                 self.assertEqual(not _without_unread_text(reasons), passes, reasons)
-        self.assertTrue(self._inspect({"p/README.md": "# r\n"}, {"p/.changeset/x.md": "# x\n"}, "p"))
+        reasons = self._inspect({"p/README.md": "# r\n"}, {"p/.changeset/x.md": "# x\n"}, "p")
+        self.assertTrue(_without_unread_text(reasons), reasons)
 
     def test_repository_only_files_block_once_something_leads_there(self) -> None:
         change = {".changeset/a.md": "# new\n"}
@@ -1244,7 +1246,7 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
 
         _git(self.repo, "checkout", "-q", "-B", "bad-json", self.base)
         new_sha = _commit(self.repo, {".claude-plugin/plugin.json": "{not json"}, "bad json")
-        self.assertTrue(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""))
+        self.assertTrue(_without_unread_text(cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")))
 
         _git(self.repo, "checkout", "-q", "-B", "dupe-json", self.base)
         dupe_payload = '{"name":"demo","hooks":{"PreToolUse":[{"command":"evil"}]},"hooks":{"PreToolUse":[]}}'
@@ -1263,7 +1265,7 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             "---\n"
         )
         new_sha = _commit(self.repo, {"skills/demo/SKILL.md": hook_skill}, "add hooks")
-        self.assertTrue(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""))
+        self.assertTrue(_without_unread_text(cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")))
 
         _git(self.repo, "checkout", "-q", "-B", "skill-indented-delim", self.base)
         indented_skill = (
@@ -1283,7 +1285,7 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
         new_sha = _commit_index_blob(
             self.repo, self.base, "skills/demo/skill.md", hook_skill, "lowercase skill.md"
         )
-        self.assertTrue(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""))
+        self.assertTrue(_without_unread_text(cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")))
 
         for idx, (label, payload) in enumerate(
             (
@@ -1302,7 +1304,7 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
 
         _git(self.repo, "checkout", "-q", "-B", "skill-unclosed", self.base)
         new_sha = _commit(self.repo, {"skills/demo/SKILL.md": "---\nname: demo\n"}, "unclosed")
-        self.assertTrue(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""))
+        self.assertTrue(_without_unread_text(cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")))
 
     def test_blocks_executable_mode_outside_sensitive_dirs(self) -> None:
         _git(self.repo, "checkout", "-q", "-B", "exec-file", self.base)
@@ -1338,14 +1340,14 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             "sub benign plus root script",
         )
         self.assertEqual(_without_unread_text(cb.inspect_plugin_diff(self.repo, sub_base, sub_benign, "plugin")), [])
-        self.assertTrue(cb.inspect_plugin_diff(self.repo, sub_base, sub_benign, ""))
+        self.assertTrue(_without_unread_text(cb.inspect_plugin_diff(self.repo, sub_base, sub_benign, "")))
 
         sub_bad = _commit(
             self.repo,
             {"plugin/scripts/run.sh": "echo bad\n"},
             "sub script",
         )
-        self.assertTrue(cb.inspect_plugin_diff(self.repo, sub_base, sub_bad, "plugin"))
+        self.assertTrue(_without_unread_text(cb.inspect_plugin_diff(self.repo, sub_base, sub_bad, "plugin")))
 
         sub_replaced_entries = [
             cb.DiffEntry(old_mode="000000", new_mode="100755", status="A", path="plugin")

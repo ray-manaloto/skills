@@ -1672,7 +1672,12 @@ def _repository_only_dirs_in_use(repo_dir: Path, commit: str) -> bool:
 
 
 def _is_inert_repository_file(repo_dir: Path, old_sha: str, new_sha: str, entry: DiffEntry) -> bool:
-    """Return True unless a Markdown file carries frontmatter or syntax that a harness acts on."""
+    """Return True unless a Markdown file carries frontmatter or syntax that a harness acts on.
+
+    A JSON file must be JSON, so that it cannot hold a plain text.
+    """
+    if entry.path.lower().endswith(".json"):
+        return not _check_plain_text_blob(repo_dir, old_sha, new_sha, entry, validate_json=True)
     if not entry.path.lower().endswith(".md"):
         return True
     if _check_plain_text_blob(repo_dir, old_sha, new_sha, entry, check_shell_injection=True):
@@ -1698,8 +1703,8 @@ def evaluate_diff_entries(
 ) -> list[str]:
     """Return blocking reasons unless every diff entry is positively allow-listed.
 
-    Text and data that a skill could point to always block. Their reasons come last,
-    so that a shortened list still shows the others.
+    Allow-listed text blocks too, because a skill can point to any of it. These
+    reasons come last, so that a shortened list still shows the others.
     """
     reasons: list[str] = []
     unread: list[str] = []
@@ -1807,7 +1812,6 @@ def evaluate_diff_entries(
             parent_dirs_lower = {p.lower() for p in parts[:-1]}
             if lower_base.endswith(".md"):
                 allowlisted = True
-                unread.append(entry.path)
                 entry_reasons.extend(
                     _check_plain_text_blob(
                         repo_dir, old_sha, new_sha, entry, check_shell_injection=True
@@ -1824,8 +1828,6 @@ def evaluate_diff_entries(
                 )
             ):
                 allowlisted = True
-                if len(parts) > 1:
-                    unread.append(entry.path)
                 entry_reasons.extend(_check_plain_text_blob(repo_dir, old_sha, new_sha, entry))
             elif (
                 lower_base.endswith(".json")
@@ -1833,7 +1835,6 @@ def evaluate_diff_entries(
                 and bool(parent_dirs_lower & ALLOWED_DATA_DIRS)
             ):
                 allowlisted = True
-                unread.append(entry.path)
                 entry_reasons.extend(
                     _check_plain_text_blob(
                         repo_dir,
@@ -1844,7 +1845,9 @@ def evaluate_diff_entries(
                     )
                 )
 
-        if not allowlisted:
+        if allowlisted:
+            unread.append(entry.path)
+        else:
             if lower_base == "plugin.json":
                 if not any("manifest sensitive field" in r for r in entry_reasons):
                     entry_reasons.append(
