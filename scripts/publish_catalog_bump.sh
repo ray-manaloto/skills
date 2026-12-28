@@ -240,6 +240,7 @@ fi
 
 # A pull request that waits for a yes carries the label that the issue watch reads.
 # Without a new commit it stays as people left it.
+# The `${x[@]+...}` form is for the bash 3.2 of macOS: there `set -u` rejects an empty array.
 edit_label=()
 create_label=()
 if [[ "${auto_merge}" != "true" ]]; then
@@ -249,10 +250,10 @@ if [[ "${auto_merge}" != "true" ]]; then
   fi
 fi
 if [[ -n "${pr}" ]]; then
-  gh pr edit "${pr}" --title "${title}" --body-file "${GROUP_DIR}/body.md" "${edit_label[@]}"
+  gh pr edit "${pr}" --title "${title}" --body-file "${GROUP_DIR}/body.md" ${edit_label[@]+"${edit_label[@]}"}
 else
   gh pr create --head "${BUMP_BRANCH}" --base main \
-    --title "${title}" --body-file "${GROUP_DIR}/body.md" "${create_label[@]}"
+    --title "${title}" --body-file "${GROUP_DIR}/body.md" ${create_label[@]+"${create_label[@]}"}
 fi
 # Only changes that pass the fail-closed diff guard merge automatically.
 if [[ "${auto_merge}" == "true" ]]; then
