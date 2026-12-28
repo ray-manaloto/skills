@@ -14,15 +14,15 @@ dependencies:
     # demolab
     - google-gemini/demolab#482f4ef68d6faf4daca4443aca7a63d073f8f21d
     # egm
-    - google/elephant-goldfish-model#3eeb6e990fce6b160e68811fb7534247c6a26a80
+    - google/elephant-goldfish-model#b60338cdfbccfd2783ada25473513f3b2a20ac5f
     # gemini-skills
     - google-gemini/gemini-skills#f4f25e3c8b55af599231b0a00f97dfd56d031cb2
     # hyperresearch
     - jordan-gibbs/hyperresearch#ea74a73af425b7ab855864be9fdb6355de90d2bd
     # last30days
-    - mvanhorn/last30days-skill#827d1080b3dfde26158dc8705176d3dfbef8061c
+    - mvanhorn/last30days-skill#d95277f2d684b4004383158cd71772e82dfd5cdb
     # mattpocock-skills
-    - mattpocock/skills#6634aff3416b6cd9cc6ac825ab68349096ff35eb
+    - mattpocock/skills#a4351dd7ce7ab86cc94a183efb05abaccbae2470
     # openai-developers-agents-sdk
     - openai/plugins/plugins/openai-developers/skills/agents-sdk#9eb71b6f05d57134d5f7ec35875f9e6bf0338eb4
     # openai-developers-build-chatgpt-app
