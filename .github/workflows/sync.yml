@@ -97,7 +97,12 @@ jobs:
               --title "${commit_title}" --body-file "${RUNNER_TEMP}/body.md"
           fi
           # Only Markdown and license changes merge without review. Scripts
-          # and other files wait for a person.
+          # and other files wait for a person, which the label shows.
           if [[ "${auto_merge}" == "true" ]]; then
             gh pr merge "${SYNC_BRANCH}" --auto --squash
+            if [[ -n "${pr}" ]]; then
+              gh pr edit "${pr}" --remove-label ready-for-agent
+            fi
+          else
+            gh pr edit "${SYNC_BRANCH}" --add-label ready-for-agent
           fi
