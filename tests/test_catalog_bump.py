@@ -817,6 +817,21 @@ class CatalogParsingTests(unittest.TestCase):
         )
 
 
+def _parse_header(text: str, _path: str) -> dict[str, object]:
+    """Stand in for PyYAML, which is not installed everywhere: flat keys and one nested level."""
+    parsed: dict[str, object] = {}
+    top = ""
+    for line in text.splitlines():
+        key, _, value = line.strip().partition(":")
+        if line.startswith(" "):
+            nested = parsed[top]
+            parsed[top] = {**(nested if isinstance(nested, dict) else {}), key: value.strip()}
+        else:
+            top = key
+            parsed[top] = value.strip()
+    return parsed
+
+
 def _without_unread_text(reasons: list[str]) -> list[str]:
     """The guard's reasons apart from "this text is unread", which every text change gets."""
     return [r for r in reasons if not r.startswith(cb.UNREAD_TEXT_REASON)]
@@ -956,6 +971,83 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
                 reasons = self._inspect(before, after)
                 expected = [f"{cb.UNREAD_TEXT_REASON}: {path}" for path in after] if waits else []
                 self.assertEqual(reasons, expected)
+
+    def test_unknown_setting_in_an_unchanged_skill_header(self) -> None:
+        def skill(setting: str, body: str = "# Demo\n") -> str:
+            return f"---\nname: demo\ndescription: Demo skill\n{setting}---\n\n{body}"
+
+        flag = "disable-model-invocation: true\n"
+        path = "skills/demo/SKILL.md"
+        nested = "x-extra:\n  allowed-tools: Bash\n"
+        dots = skill(flag).replace("true\n---", "true\n...")
+        crlf = skill(flag, "# Demo 2\n").replace("---\n\n#", "---\r\n\n#")
+        for label, before, after, waits in (
+            ("same header", {path: skill(flag)}, {path: skill(flag, "# Demo 2\n")}, False),
+            ("changed setting", {path: skill(flag)}, {path: skill(flag.replace("true", "false"))}, True),
+            ("equal to a parser", {path: skill(flag)}, {path: skill(flag.replace("true", "1"))}, True),
+            ("other known setting changed", {path: skill(flag)}, {path: skill(flag).replace("Demo skill", "D")}, True),
+            ("other line ending", {path: skill(flag)}, {path: crlf}, True),
+            ("new setting", {path: skill("")}, {path: skill(flag)}, True),
+            ("removed setting", {path: skill(flag)}, {path: skill("")}, True),
+            ("new file", {"README.md": "# r\n"}, {path: skill(flag)}, True),
+            ("unreadable header", {path: skill("x: [\n")}, {path: skill("x: [\n", "# Demo 2\n")}, True),
+            ("ends with dots", {path: dots}, {path: dots.replace("...\n", "...\nallowed-tools: Bash\n---\n")}, True),
+            ("header never ends", {path: "---\nx: 1\n"}, {path: "---\nx: 1\ny\n"}, True),
+            ("tools list", {path: skill("allowed-tools: Bash\n")}, {path: skill("allowed-tools: Bash\n", "2\n")}, True),
+            ("nested tools list", {path: skill(nested)}, {path: skill(nested, "2\n")}, True),
+            ("hooks", {path: skill("hooks: x\n")}, {path: skill("hooks: x\n", "2\n")}, True),
+            ("agent", {"agents/a.md": skill(flag)}, {"agents/a.md": skill(flag, "2\n")}, True),
+        ):
+            with self.subTest(label), mock.patch.object(cb, "_load_yaml_no_dupes", side_effect=_parse_header):
+                reasons = self._inspect(before, after)
+                self.assertEqual(bool(_without_unread_text(reasons)), waits, reasons)
+                self.assertIn(f"{cb.UNREAD_TEXT_REASON}: {next(iter(after))}", reasons)
+
+    def test_a_renamed_skill_with_an_unknown_setting_waits(self) -> None:
+        content = "---\nname: demo\ndescription: Demo skill\ncontext: fork\n---\n\n# Demo\n"
+        old = _commit(self.repo, {"skills/a/SKILL.md": content}, "old name")
+        _git(self.repo, "mv", "skills/a", "skills/b")
+        new = _commit(self.repo, {}, "new name")
+        with mock.patch.object(cb, "_load_yaml_no_dupes", side_effect=_parse_header):
+            reasons = cb.inspect_plugin_diff(self.repo, old, new, "")
+        self.assertTrue(any("skills/b/SKILL.md (new)" in r and "'context'" in r for r in reasons), reasons)
+
+    def test_pin_moves_to_exactly_the_compared_commit(self) -> None:
+        read = _commit(self.repo, {"README.md": "# read\n"}, "read")
+        latest = _commit(self.repo, {"README.md": "# newer\n"}, "newer")
+        _git(self.repo, "checkout", "-q", "-b", "side", self.base)
+        side = _commit(self.repo, {"README.md": "# side\n"}, "side")
+        _git(self.repo, "tag", "-a", "v-read", "-m", "tag", read)
+        tag_object = _git(self.repo, "rev-parse", "v-read")
+        with tempfile.TemporaryDirectory() as tmp:
+            apm_file, sources_file = Path(tmp) / "apm.yml", Path(tmp) / "sources.toml"
+            sources_file.write_text('[[plugin]]\nname = "demo"\nrepo = "owner/demo"\ntrack = "tag"\n', encoding="utf-8")
+            catalog = "name: demo\ndependencies:\n  apm:\n    - owner/demo#{} # v1\n"
+
+            def pin(old: str, new: str, name: str = "demo") -> str:
+                apm_file.write_text(catalog.format(self.base), encoding="utf-8")
+                with (
+                    mock.patch.object(cb, "resolve_plugin_ref", return_value=(latest, "v2")),
+                    mock.patch.object(cb, "_ensure_repo_commits", return_value=self.repo),
+                    mock.patch("sys.stdout"),
+                ):
+                    cb.cmd_pin(apm_file, sources_file, name, old, new)
+                return apm_file.read_text(encoding="utf-8")
+
+            self.assertEqual(pin(self.base, read), catalog.format(read).replace(" # v1", ""))
+            self.assertEqual(pin(self.base, latest), catalog.format(latest).replace("v1", "v2"))
+            for label, args, message in (
+                ("another current pin", (read, latest), "is pinned to"),
+                ("same commit", (self.base, self.base), "not another full commit"),
+                ("short commit", (self.base, read[:12]), "not another full commit"),
+                ("tag object", (self.base, tag_object), "is not a commit"),
+                ("not on the tracked ref", (self.base, side), "not part of the tracked"),
+                ("unknown plugin", (self.base, read, "other"), "no plugin"),
+            ):
+                with self.subTest(label):
+                    with self.assertRaisesRegex(cb.CatalogError, message):
+                        pin(*args)
+                    self.assertEqual(apm_file.read_text(encoding="utf-8"), catalog.format(self.base))
 
     def test_unread_text_is_listed_after_the_other_reasons(self) -> None:
         reasons = self._inspect({"README.md": "# r\n"}, {"README.md": "# r2\n", "scripts/run.sh": "id\n"})
