@@ -1918,6 +1918,9 @@ def _renamed_by_symlink(repo_dir: Path, commit: str, paths: list[str]) -> list[s
             target = _read_git_blob(repo_dir, commit, link).decode("utf-8", "surrogateescape")
             resolved = posixpath.normpath(posixpath.join(posixpath.dirname(link), target))
             links.append((same(link), "" if resolved == "." else same(resolved)))
+    if any(_is_within_subpath(target, link) for _link, target in links for link, _target in links):
+        # Where a chain of links ends is not worked out.
+        return [f"a symlink leads to another one, so how this file is loaded was not checked: {path}" for path in paths]
     reasons = []
     for path in paths:
         for link, target in links:

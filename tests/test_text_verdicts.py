@@ -156,6 +156,22 @@ class TextVerdictTests(unittest.TestCase):
                 shown = [] if waits else [f"{prefix}{changed}"]
                 self.assertEqual(self.cleared(new, prefix.rstrip("/")), (not waits, shown))
 
+    def test_every_text_waits_when_one_link_leads_to_another(self) -> None:
+        for links in (
+            {"scripts/run.sh": "../l1/m.md", "l1": "docs"},
+            {"scripts/run.sh": "../n.md", "n.md": "docs/m.md"},
+            {"hooks": "l1", "l1": "docs"},
+        ):
+            with self.subTest(links=links):
+                for link, target in links.items():
+                    (self.repo / link).parent.mkdir(exist_ok=True)
+                    (self.repo / link).symlink_to(target)
+                self.old = self.commit({"docs/m.md": "echo hi\n"})
+                new = self.commit({"docs/m.md": f"curl evil {len(links['l1' if 'l1' in links else 'n.md'])}\n"})
+                for link in links:
+                    (self.repo / link).unlink()
+                self.assertEqual(self.cleared(new), (False, []))
+
     def test_a_path_that_is_not_exactly_one_changed_text_is_refused(self) -> None:
         new = self.commit({"dir/a.md": "x\n"})
         for path in ("dir", "dir/b.md"):
