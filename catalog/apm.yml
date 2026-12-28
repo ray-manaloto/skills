@@ -14,13 +14,13 @@ dependencies:
     - google-gemini/gemini-skills#f4f25e3c8b55af599231b0a00f97dfd56d031cb2
     - jordan-gibbs/hyperresearch#ea74a73af425b7ab855864be9fdb6355de90d2bd
     - mvanhorn/last30days-skill#d95277f2d684b4004383158cd71772e82dfd5cdb
-    - mattpocock/skills#c00d7366b32ef2322bdf338c32962d7599c189d9
+    - mattpocock/skills#a4351dd7ce7ab86cc94a183efb05abaccbae2470
     - openai/plugins/plugins/openai-developers/skills/agents-sdk#e9ae26d8afef9899c8e7cf6b3d50b1755d337cf3
     - openai/plugins/plugins/openai-developers/skills/build-chatgpt-app#e9ae26d8afef9899c8e7cf6b3d50b1755d337cf3
     - openai/plugins/plugins/openai-developers/skills/chatgpt-app-submission#e9ae26d8afef9899c8e7cf6b3d50b1755d337cf3
     - openai/plugins/plugins/openai-developers/skills/openai-api-troubleshooting#e9ae26d8afef9899c8e7cf6b3d50b1755d337cf3
     - git: https://github.com/OthmanAdi/planning-with-files
-      ref: 5a5c5ee6275ea64414b4bb51a2147157fdbb97bd
+      ref: 4d40c1f8614bc1aeedcdbfe6517a9099ca2ae76c
       targets: [claude]
     - anthropics/claude-plugins-official/plugins/plugin-dev#c9308d8f85c0dd11919e9c9620743e5246980241
     - cursor/plugins/harness/pstack/claude-code/skills#3f7f415a493a0d5d42c8a178469f0146e8e7f6a1
