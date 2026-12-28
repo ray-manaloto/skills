@@ -47,6 +47,8 @@ REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 GITHUB_URL_RE = re.compile(
     r"^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$"
 )
+TAG_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+PIN_COMMENT_RE = re.compile(r"(?<=[0-9a-f]{40})[ \t]+#[^\n]*")
 PLUGIN_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
 SENSITIVE_DIRS = frozenset({"hooks", "scripts", "bin", "workflows", "monitors"})
@@ -649,8 +651,12 @@ def check_pins_can_merge_separately(entries: list[ApmEntry]) -> None:
             )
 
 
-def rewrite_apm_yml_refs(text: str, updates: dict[int, tuple[str, str]]) -> str:
-    """Replace only the 40-hex commit SHA on each targeted line."""
+def rewrite_apm_yml_refs(
+    text: str,
+    updates: dict[int, tuple[str, str]],
+    labels: dict[int, str] | None = None,
+) -> str:
+    """Replace the 40-hex commit SHA on each targeted line, and the tag in a comment after it."""
     if not updates:
         return text
     lines = text.splitlines(keepends=True)
@@ -663,7 +669,10 @@ def rewrite_apm_yml_refs(text: str, updates: dict[int, tuple[str, str]]) -> str:
             raise CatalogError(
                 f"apm.yml line {line_idx + 1}: expected exactly 1 occurrence of {old_sha}, found {count}"
             )
-        lines[line_idx] = line.replace(old_sha, new_sha, 1)
+        line = line.replace(old_sha, new_sha, 1)
+        label = (labels or {}).get(line_idx, "")
+        comment = f" # {label}" if TAG_LABEL_RE.match(label) else ""
+        lines[line_idx] = PIN_COMMENT_RE.sub(comment, line)
     return "".join(lines)
 
 
@@ -748,6 +757,20 @@ def _ensure_repo_commits(cache: dict[str, Path], work_dir: Path, repo: str, shas
         cache[repo] = repo_dir
     git("fetch", "-q", "--filter=blob:none", "origin", *sorted(shas), cwd=repo_dir)
     return repo_dir
+
+
+def installed_folder_unchanged(repo_dir: Path, old_sha: str, new_sha: str, subpath: str) -> bool:
+    """Return True if a plugin below the repository root has the same files at both commits.
+
+    A folder with a symlink never counts as unchanged, because the target may have moved.
+    """
+    if not subpath:
+        return False
+    old, new = (
+        git("ls-tree", "-r", "-z", sha, "--", subpath, cwd=repo_dir, text=False).stdout
+        for sha in (old_sha, new_sha)
+    )
+    return bool(new) and old == new and all(m != "120000" for m, _type, _path in _parse_ls_tree_z(new))
 
 
 def is_ancestor_commit(repo_dir: Path, ancestor: str, descendant: str) -> bool:
@@ -2457,6 +2480,7 @@ def write_groups(
     updates: dict[int, tuple[str, str]],
     outcomes: list[BumpOutcome],
     line_by_name: dict[str, int],
+    labels: dict[int, str],
     crosscheck: str | None,
 ) -> None:
     """Write one directory per pull request: `auto`, and `review-<plugin>` for every plugin.
@@ -2470,7 +2494,7 @@ def write_groups(
         group = groups_dir / name
         group.mkdir(parents=True)
         lines = [line_by_name[o.source.name] for o in members if o.status == "bumped"]
-        text = rewrite_apm_yml_refs(original_text, {i: updates[i] for i in lines})
+        text = rewrite_apm_yml_refs(original_text, {i: updates[i] for i in lines}, labels)
         (group / "apm.yml").write_text(text, encoding="utf-8")
         (group / "title").write_text(f"{title}\n", encoding="utf-8")
         (group / "auto-merge").write_text("true\n" if auto else "false\n", encoding="utf-8")
@@ -2507,6 +2531,7 @@ def cmd_update(
 
     outcomes: list[BumpOutcome] = []
     updates: dict[int, tuple[str, str]] = {}
+    labels: dict[int, str] = {}  # the tag of each updated pin
     any_error = False
     any_blocked = False
 
@@ -2574,6 +2599,18 @@ def cmd_update(
                         )
                     )
                     continue
+                if installed_folder_unchanged(repo_dir, entry.ref, resolved_sha, source.path):
+                    # Moving the pin would cut a release that changes nothing on a machine.
+                    outcomes.append(
+                        BumpOutcome(
+                            source=source,
+                            old_sha=entry.ref,
+                            new_sha=entry.ref,
+                            resolved_ref=ref_label,
+                            status="unchanged",
+                        )
+                    )
+                    continue
                 extra_blocks: list[str] = []
                 if not is_ancestor_commit(repo_dir, entry.ref, resolved_sha):
                     kind = "diverged release or backport" if source.track == "tag" else "rewritten branch history"
@@ -2607,6 +2644,8 @@ def cmd_update(
             if blocked:
                 any_blocked = True
             updates[entry.ref_line_idx] = (entry.ref, resolved_sha)
+            if source.track == "tag":
+                labels[entry.ref_line_idx] = ref_label
             outcomes.append(
                 BumpOutcome(
                     source=source,
@@ -2619,7 +2658,7 @@ def cmd_update(
                 )
             )
 
-    updated_text = rewrite_apm_yml_refs(original_text, updates)
+    updated_text = rewrite_apm_yml_refs(original_text, updates, labels)
     if not dry_run and updates and not any_error:
         apm_file.write_text(updated_text, encoding="utf-8")
 
@@ -2634,7 +2673,7 @@ def cmd_update(
     crosscheck = None if (skip_apm_crosscheck or any_error) else run_apm_crosscheck(updated_text)
     if groups_dir and not any_error:
         line_by_name = {source.name: entry.ref_line_idx for source, entry in matched}
-        write_groups(groups_dir, original_text, updates, outcomes, line_by_name, crosscheck)
+        write_groups(groups_dir, original_text, updates, outcomes, line_by_name, labels, crosscheck)
     if summary_path:
         summary_path.write_text(format_summary(outcomes, auto_merge, crosscheck), encoding="utf-8")
     if auto_merge_flag:

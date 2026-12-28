@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the branch-ownership guard of `scripts/publish_catalog_bump.sh` across 10 scenarios.
+"""Verify the branch-ownership guard of `scripts/publish_catalog_bump.sh` across 11 scenarios.
 
 Moved from unit tests to an hk/doctor gate per verification-altitude rules because it
 asserts behavior of the real publishing script that `.github/workflows/catalog-bump.yml` runs.
@@ -89,7 +89,9 @@ def _run_case(
         _git(origin, "init", "--bare", "-b", "main")
         _init_repo(work)
         (work / "catalog").mkdir()
-        (work / "catalog" / "apm.yml").write_text("v1\n", encoding="utf-8")
+        # "refresh" needs a second pin that moves on main; the others get by with one line.
+        second_pin = "# other\nother-1\n" if expect == "refresh" else ""
+        (work / "catalog" / "apm.yml").write_text(f"v1\n{second_pin}", encoding="utf-8")
         _git(work, "add", "--", "catalog/apm.yml")
         _git(work, "commit", "-q", "-m", "init")
         _git(work, "remote", "add", "origin", str(origin))
@@ -99,8 +101,8 @@ def _run_case(
         compare_payload = json.dumps({"ahead_by": 0, "commits": [], "files": []})
         if existing_remote:
             _git(work, "checkout", "-q", "-b", "catalog/bump")
-            if expect in ("recover", "close_ok", "refuse_unsigned", "refuse_conflict"):
-                (work / "catalog" / "apm.yml").write_text("v1.5\n", encoding="utf-8")
+            if expect in ("recover", "close_ok", "refuse_unsigned", "refuse_conflict", "refresh"):
+                (work / "catalog" / "apm.yml").write_text(f"v1.5\n{second_pin}", encoding="utf-8")
                 _git(work, "add", "--", "catalog/apm.yml")
                 _git(work, "commit", "-q", "-m", "bot bump")
                 tip_sha = _git(work, "rev-parse", "HEAD")
@@ -166,11 +168,17 @@ def _run_case(
             if expect == "refuse_conflict":
                 (work / "catalog" / "apm.yml").write_text("v1.7\n", encoding="utf-8")
                 _git(work, "commit", "-q", "-m", "main moves the same pin", "--", "catalog/apm.yml")
+            if expect == "refresh":
+                (work / "catalog" / "apm.yml").write_text("v1\n# other\nother-2\n", encoding="utf-8")
+                _git(work, "commit", "-q", "-m", "main moves another pin", "--", "catalog/apm.yml")
 
         # The fixture manifest is not a real catalog, so stand in for its validation.
         (work / "scripts").mkdir()
         (work / "scripts" / "catalog_bump.py").write_text("", encoding="utf-8")
-        (runner_tmp / "apm.yml").write_text("v1\n" if clean_manifest else "v2\n", encoding="utf-8")
+        group_text = "v1\n" if clean_manifest else "v2\n"
+        if expect == "refresh":
+            group_text += "# other\nother-2\n"
+        (runner_tmp / "apm.yml").write_text(group_text, encoding="utf-8")
         (runner_tmp / "title").write_text("fix(catalog): bump pinned plugins\n", encoding="utf-8")
         (runner_tmp / "auto-merge").write_text(f"{auto_merge_val}\n", encoding="utf-8")
         (runner_tmp / "summary.md").write_text("summary\n", encoding="utf-8")
@@ -192,7 +200,7 @@ def _run_case(
             "if args[:2] == ['pr', 'list']:\n"
             "    sys.stdout.write((runner_tmp / 'prs.json').read_text(encoding='utf-8'))\n"
             "elif args[:2] == ['pr', 'view']:\n"
-            "    sys.stdout.write('OPEN\\n')\n"
+            "    sys.stdout.write('false\\n' if 'autoMergeRequest' in args else 'OPEN\\n')\n"
             "elif args[:2] == ['api', 'graphql']:\n"
             "    req = json.loads(sys.stdin.read())\n"
             "    inp = req['variables']['input']\n"
@@ -272,6 +280,21 @@ def _run_case(
             cur_sha = _git(origin, "rev-parse", "refs/heads/catalog/bump")
             if cur_sha != existing_sha:
                 raise AssertionError(f"{name}: remote branch mutated ({existing_sha} -> {cur_sha})")
+        elif expect == "refresh":
+            if proc.returncode != 0:
+                raise AssertionError(f"{name}: expected 0, got {proc.returncode}: {proc.stderr}")
+            if "pr edit 7" not in log_text or "--add-label ready-for-agent" not in log_text or "pr create" in log_text:
+                raise AssertionError(f"{name}: expected only an edit of PR 7: {log_text!r}")
+            # The branch carries its own bump only, and still merges into the newer main.
+            branch_text = _git(origin, "show", "refs/heads/catalog/bump:catalog/apm.yml")
+            if branch_text != "v2\n# other\nother-1":
+                raise AssertionError(f"{name}: unexpected branch content {branch_text!r}")
+            _git(work, "fetch", "-q", "origin", "catalog/bump")
+            _git(work, "checkout", "-q", "--", "catalog/apm.yml")
+            _git(work, "merge", "-q", "--no-edit", "FETCH_HEAD")
+            merged = (work / "catalog" / "apm.yml").read_text(encoding="utf-8")
+            if merged != "v2\n# other\nother-2\n":
+                raise AssertionError(f"{name}: unexpected merge result {merged!r}")
         elif expect == "close_ok":
             if proc.returncode != 0:
                 raise AssertionError(f"{name}: expected 0, got {proc.returncode}: {proc.stderr}")
@@ -326,6 +349,7 @@ def main() -> int:
         ("human_open_pr_refused", True, human_pr, "refuse_human_pr", False, "false"),
         ("orphan_bot_branch_recovery", True, "[]", "recover", False, "false"),
         ("branch_too_far_behind_main", True, "[]", "refuse_conflict", False, "false"),
+        ("refresh_after_main_moved_another_pin", True, bot_pr, "refresh", False, "false"),
         ("open_pr_with_maintainer_commit", True, bot_pr, "refuse_pr", False, "false"),
         ("unchanged_open_pr_with_maintainer_commit", True, bot_pr, "refuse_close", True, "false"),
         ("unchanged_bot_pr_closes_with_lease", True, bot_pr, "close_ok", True, "false"),
