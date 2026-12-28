@@ -92,11 +92,16 @@ Per-plugin tracking modes live in [`catalog-sources.toml`](catalog-sources.toml)
 [`scripts/catalog_bump.py`](scripts/catalog_bump.py) (with a fail-closed diff
 guard and anti-downgrade check). The guard also stops every changed text,
 because it cannot judge what a text tells an agent to do. Only files in
-`.github/traffic/` pass, as long as they gain no new word. If nothing else stops a bump, an
+`.github/traffic/` pass, as long as they gain no new word. A setting in a
+skill's header that the guard doesn't know stops a bump only if the header is
+new or changed; tools lists, hooks and MCP servers there always do. If nothing else stops a bump, an
 [AI reader](#the-ai-reader) can lift that. Bumps that pass the guard share the pull request on
 `catalog/auto`, which merges by itself. Every other plugin gets its own pull
 request on `catalog/review-<plugin>` with the label `ready-for-agent`
-and waits for a yes. A plugin that is one folder of a larger repository gets no
+and waits for a yes, which is the merge of that pull request. The job moves such
+a pull request on to newer upstream commits. To let in exactly what was read,
+run `python3 scripts/catalog_bump.py pin <plugin> <old-sha> <new-sha>` and ship
+the changed pin; it refuses if `<old-sha>` is not the current pin. A plugin that is one folder of a larger repository gets no
 bump while that folder stays the same. The comment line above each pin lets these pull requests
 merge independently. If one falls too far behind `main` to be refreshed, the
 job fails and says which branch to delete.

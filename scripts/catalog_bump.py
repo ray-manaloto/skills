@@ -106,8 +106,8 @@ ALLOWED_FRONTMATTER_KEYS = frozenset(
     {"name", "description", "license", "metadata", "compatibility"}
 )
 # Capability-bearing keys refused anywhere inside an allowed frontmatter value
-# (for example `metadata.allowed-tools`). Compared lowercased without `-`, `_`
-# or whitespace.
+# (for example `metadata.allowed-tools`), and at the top of an unchanged skill
+# header. Compared lowercased without `-`, `_` or whitespace.
 NESTED_CAPABILITY_KEYS = frozenset(
     {
         "allowedtools",
@@ -207,6 +207,7 @@ ALLOWED_DIFF_STATES = frozenset(
     }
 )
 SPECIAL_GIT_MODES = frozenset({"120000", "160000"})
+SKILL_HEADER_RE = re.compile(rb"\A---[ \t]*\r?\n.*?^(?:---|\.\.\.)[ \t]*(?:\r?\n|\Z)", re.DOTALL | re.MULTILINE)
 FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z_][\w-]*):(?:\s*(.*))?$")
 FORBIDDEN_FRONTMATTER_KEY_RE = re.compile(
     r"^[ \t]*(hooks|mcpservers|mcp_servers|mcp-servers|permissionmode)[ \t]*:",
@@ -911,7 +912,16 @@ MAX_REASONS_PER_PLUGIN = 50
 MAX_SUMMARY_CHARS = 50_000
 
 
-def _validate_yaml_subset_syntax(lines: list[str], path: str, *, require_mapping: bool) -> str | None:
+def _is_allowed_header_key(key: str, header_unchanged: bool) -> bool:
+    """Return True for an allow-listed key, and in an unchanged header for any key not known to grant something."""
+    if key.lower() in ALLOWED_FRONTMATTER_KEYS:
+        return True
+    return header_unchanged and re.sub(r"[-_\s]", "", key.lower()) not in NESTED_CAPABILITY_KEYS
+
+
+def _validate_yaml_subset_syntax(
+    lines: list[str], path: str, *, require_mapping: bool, header_unchanged: bool = False
+) -> str | None:
     """Fail-closed syntax check for YAML frontmatter / reference YAML without PyYAML."""
     flow_stack: list[str] = []
     in_single = False
@@ -1002,7 +1012,7 @@ def _validate_yaml_subset_syntax(lines: list[str], path: str, *, require_mapping
                 if key.lower() in seen_top_keys:
                     return f"{path}: duplicate YAML frontmatter key {key!r}"
                 seen_top_keys.add(key.lower())
-                if key.lower() not in ALLOWED_FRONTMATTER_KEYS:
+                if not _is_allowed_header_key(key, header_unchanged):
                     return f"{path}: YAML frontmatter key {key!r} is outside auto-merge allowlist"
                 val = (key_match.group(2) or "").strip()
                 if re.match(r"^[|>][+-]?\d*$", val):
@@ -1130,6 +1140,7 @@ def _check_frontmatter(
     path: str,
     *,
     require_frontmatter: bool,
+    header_unchanged: bool = False,
 ) -> str | None:
     # Reject bare CR or YAML 1.1 line separators anywhere before splitting so
     # alternate parsers cannot split a line into a hidden frontmatter block.
@@ -1170,7 +1181,9 @@ def _check_frontmatter(
     fm_lines = lines[start_idx + 1 : closing_idx]
     fm_text = "\n".join(fm_lines)
     # Run the strict syntax + allowlist check first (preserves forbidden-key messages).
-    subset_err = _validate_yaml_subset_syntax(fm_lines, path, require_mapping=True)
+    subset_err = _validate_yaml_subset_syntax(
+        fm_lines, path, require_mapping=True, header_unchanged=header_unchanged
+    )
     if subset_err:
         return subset_err
     # Require full YAML parsing (PyYAML) before approving auto-merge.
@@ -1183,7 +1196,7 @@ def _check_frontmatter(
     if not isinstance(parsed, dict):
         return f"{path}: YAML frontmatter root is not a mapping"
     for key in parsed:
-        if not isinstance(key, str) or key.lower() not in ALLOWED_FRONTMATTER_KEYS:
+        if not isinstance(key, str) or not _is_allowed_header_key(key, header_unchanged):
             return f"{path}: YAML frontmatter key {key!r} is outside auto-merge allowlist"
     seen_containers: set[int] = {id(parsed)}
     for key, value in parsed.items():
@@ -1240,6 +1253,16 @@ def _check_plain_text_blob(
     return reasons
 
 
+def _has_same_header(repo_dir: Path, old_sha: str, new_sha: str, path: str) -> bool:
+    """Return True if a file starts with the same header at both commits.
+
+    Compares the exact bytes: to a parser, `1` can equal `true`, and other line
+    endings can hide the header from another one.
+    """
+    old, new = (SKILL_HEADER_RE.match(_read_git_blob(repo_dir, sha, path)) for sha in (old_sha, new_sha))
+    return bool(old and new) and old[0] == new[0]
+
+
 def _check_markdown_frontmatter_change(
     repo_dir: Path,
     old_sha: str,
@@ -1254,6 +1277,10 @@ def _check_markdown_frontmatter_change(
         checks.append(("old", old_sha))
     if entry.status != "D":
         checks.append(("new", new_sha))
+    # A setting that this guard doesn't know is no reason to wait while a skill's header stays the same (D430-1).
+    header_unchanged = (
+        require_frontmatter and entry.status == "M" and _has_same_header(repo_dir, old_sha, new_sha, entry.path)
+    )
     for label, commit in checks:
         try:
             text = _read_git_blob(repo_dir, commit, entry.path).decode("utf-8")
@@ -1261,7 +1288,10 @@ def _check_markdown_frontmatter_change(
             reasons.append(f"{entry.path} ({label}): unreadable ({exc})")
             continue
         issue = _check_frontmatter(
-            text, f"{entry.path} ({label})", require_frontmatter=require_frontmatter
+            text,
+            f"{entry.path} ({label})",
+            require_frontmatter=require_frontmatter,
+            header_unchanged=header_unchanged,
         )
         if issue:
             reasons.append(issue)
@@ -2474,6 +2504,34 @@ def cmd_local_skills(apm_file: Path) -> None:
         print(skill)
 
 
+def cmd_pin(apm_file: Path, sources_file: Path, name: str, old_sha: str, new_sha: str) -> None:
+    """Move one pin from exactly `old_sha` to exactly `new_sha`, the two commits that somebody compared."""
+    original_text = apm_file.read_text(encoding="utf-8")
+    matched = match_catalog_entries(load_catalog_sources(sources_file), parse_apm_yml(original_text))
+    found = [(source, entry) for source, entry in matched if source.name == name]
+    if not found:
+        raise CatalogError(f"no plugin {name!r} in {sources_file}")
+    source, entry = found[0]
+    if entry.ref != old_sha:
+        raise CatalogError(f"{name} is pinned to {entry.ref}, so a comparison that starts at {old_sha} does not cover it")
+    if old_sha == new_sha or not SHA40_RE.match(new_sha):
+        raise CatalogError(f"{name}: not another full commit SHA: {new_sha!r}")
+    latest, label = resolve_plugin_ref(source)
+    with tempfile.TemporaryDirectory(prefix="catalog-bump-git-") as tmp:
+        repo_dir = _ensure_repo_commits({}, Path(tmp), source.repo, {old_sha, new_sha, latest})
+        if not is_ancestor_commit(repo_dir, old_sha, new_sha):
+            raise CatalogError(f"{name}: {new_sha} is not a descendant of the current pin")
+        if not is_ancestor_commit(repo_dir, new_sha, latest):
+            raise CatalogError(f"{name}: {new_sha} is not part of the tracked {source.track} {label}")
+        subpath_err = verify_subpath_exists(repo_dir, new_sha, source.path)
+        if subpath_err is not None:
+            raise CatalogError(f"{name}: {subpath_err}")
+    labels = {entry.ref_line_idx: label} if source.track == "tag" and new_sha == latest else {}
+    updated = rewrite_apm_yml_refs(original_text, {entry.ref_line_idx: (old_sha, new_sha)}, labels)
+    apm_file.write_text(updated, encoding="utf-8")
+    print(f"ok: {name} pinned, https://github.com/{source.repo}/compare/{old_sha}...{new_sha}")
+
+
 def write_groups(
     groups_dir: Path,
     original_text: str,
@@ -2728,6 +2786,13 @@ def main() -> int:
     local_skills = sub.add_parser("local-skills")
     local_skills.add_argument("--apm-file", type=Path, default=APM_FILE)
 
+    pin = sub.add_parser("pin", help="move one pin to exactly the commit that a person or their reader has compared")
+    pin.add_argument("name")
+    pin.add_argument("old_sha", help="must be the current pin")
+    pin.add_argument("new_sha")
+    pin.add_argument("--apm-file", type=Path, default=APM_FILE)
+    pin.add_argument("--sources-file", type=Path, default=CATALOG_SOURCES_FILE)
+
     update = sub.add_parser("update")
     update.add_argument("--apm-file", type=Path, default=APM_FILE)
     update.add_argument("--sources-file", type=Path, default=CATALOG_SOURCES_FILE)
@@ -2756,6 +2821,9 @@ def main() -> int:
             return 0
         if args.command == "local-skills":
             cmd_local_skills(args.apm_file)
+            return 0
+        if args.command == "pin":
+            cmd_pin(args.apm_file, args.sources_file, args.name, args.old_sha, args.new_sha)
             return 0
         return cmd_update(
             apm_file=args.apm_file,
