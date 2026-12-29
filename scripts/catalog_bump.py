@@ -9,9 +9,8 @@ Commands:
           strictly as an informational cross-check.
 
 Standard library by default (uses PyYAML when installed and/or `apm` for YAML
-validation). Upstream git fetches are anonymous over HTTPS; optional GH_TOKEN
-or GITHUB_TOKEN is sent only to api.github.com for release lookups and is never
-printed or logged.
+validation). Everything from upstream is read anonymously over HTTPS, without a
+token and without GitHub's API.
 """
 
 from __future__ import annotations
@@ -32,6 +31,7 @@ import tempfile
 import tomllib
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -692,30 +692,34 @@ def classify_commit_title(old_names: set[str], new_names: set[str], bumped_count
     return ""
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args: object) -> None:
+        return None
+
+
 def _github_latest_release_tag(repo: str) -> str:
-    url = f"https://api.github.com/repos/{repo}/releases/latest"
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "ray-manaloto-skills-catalog-bump",
-    }
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(url, headers=headers)
+    """Return the tag that GitHub's page for the latest release leads to.
+
+    It is the release that the API calls the latest. The API allows 60 requests an hour without a token, and the
+    release feed does not say which entry counts: in jdx/mise, other packages come first.
+    """
+    page = f"https://github.com/{repo}/releases"
+    request = urllib.request.Request(
+        f"{page}/latest", method="HEAD", headers={"User-Agent": "ray-manaloto-skills-catalog-bump"}
+    )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=30) as response:
+            status, target = response.status, ""
     except urllib.error.HTTPError as exc:
-        raise CatalogError(
-            f"{repo}: GitHub Releases API returned HTTP {exc.code} for releases/latest"
-        ) from None
-    except urllib.error.URLError as exc:
-        raise CatalogError(f"{repo}: GitHub Releases API request failed: {exc.reason}") from None
-    tag_name = payload.get("tag_name") if isinstance(payload, dict) else None
-    if not isinstance(tag_name, str) or not tag_name.strip():
-        raise CatalogError(f"{repo}: releases/latest response missing tag_name")
-    return tag_name.strip()
+        status, target = exc.code, exc.headers.get("Location") or ""
+        exc.close()
+    except OSError as exc:
+        raise CatalogError(f"{repo}: the page of the latest release cannot be read: {type(exc).__name__}") from None
+    found = re.fullmatch(rf"(?i:{re.escape(page)})/tag/([!-~]+)", target)
+    tag = urllib.parse.unquote(found[1]) if status == 302 and found else ""
+    if not tag or not tag.isprintable() or " " in tag:
+        raise CatalogError(f"{repo}: the page of the latest release leads to no release (HTTP {status})")
+    return tag
 
 
 def resolve_plugin_ref(source: PluginSource) -> tuple[str, str]:

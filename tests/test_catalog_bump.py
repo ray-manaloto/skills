@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import datetime
+import email
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.request
+import urllib.response
 from pathlib import Path
 from typing import ClassVar
 from unittest import mock
@@ -281,6 +285,47 @@ class CatalogParsingTests(unittest.TestCase):
             self.assertRaises(cb.CatalogError),
         ):
             cb.resolve_plugin_ref(source)
+
+    def test_the_latest_release_is_the_one_that_githubs_page_leads_to(self) -> None:
+        base = "https://github.com/o/demo/releases"
+        build = urllib.request.build_opener
+        for status, target, tag in (
+            (302, f"{base}/tag/v1.2.3", "v1.2.3"),
+            (302, "https://github.com/O/Demo/releases/tag/pkg%2Fv1%2B2", "pkg/v1+2"),
+            (302, base, None),  # there is no release
+            (302, f"{base}/tag/", None),
+            (302, f"{base}/tag/v1%0Ax", None),
+            (302, f"{base}/tag/v1%20x", None),
+            (302, "https://github.com/other/demo/releases/tag/v9", None),
+            (302, "https://evil.example/o/demo/releases/tag/v9", None),
+            (301, f"{base}/tag/v1.2.3", None),
+            (404, "", None),
+            (429, "", None),
+            (200, "", None),
+        ):
+            with self.subTest(status=status, target=target):
+                asked: list[urllib.request.Request] = []
+
+                class Answer(urllib.request.HTTPSHandler):
+                    def https_open(self, request, status=status, target=target, asked=asked):
+                        asked.append(request)
+                        headers = email.message_from_string(f"Location: {target}\n\n" if target else "\n")
+                        answer = urllib.response.addinfourl(io.BytesIO(), headers, request.full_url, status)
+                        answer.msg = "x"
+                        return answer
+
+                with (
+                    mock.patch.dict(os.environ, {"GH_TOKEN": "tok" + "-a"}),
+                    mock.patch.object(cb.urllib.request, "build_opener", lambda *more, a=Answer: build(a, *more)),
+                ):
+                    if tag:
+                        self.assertEqual(cb._github_latest_release_tag("o/demo"), tag)
+                    else:
+                        with self.assertRaises(cb.CatalogError):
+                            cb._github_latest_release_tag("o/demo")
+                # One request, no other host and no token.
+                self.assertEqual([request.full_url for request in asked], [f"{base}/latest"])
+                self.assertNotIn("Authorization", asked[0].headers)
 
     def test_run_apm_crosscheck_strips_tokens_and_catches_timeout(self) -> None:
         seen_envs: list[dict[str, str]] = []
