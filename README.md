@@ -126,7 +126,13 @@ The prompt, the answer's schema and the checks are in
   files that a link reaches through another link, invisible characters in a new
   line, a new line of over 150,000 characters, a change that needs more than 40
   requests, or a plugin with more than 24 million characters. Pictures, and
-  sounds and fonts that did not change, are only named to the reader.
+  sounds and fonts that did not change, are only named to the reader. They must
+  start like one, must not be a text and must not be executable.
+- **Starts a test, an example or a document:** an update that makes the plugin
+  start or load a file from such a folder always waits for a person, because what
+  is there may show an attack on purpose. The job finds the plain ways itself (a
+  manifest, hook, server setting, header or a command in a script). For all other
+  ways it depends on the reader, who is told to give no clear answer then.
 
 Longer updates are split between their files, and every part must be cleared. A
 verdict on a change counts only for the exact same plugin, commits and files. A

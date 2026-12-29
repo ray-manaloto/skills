@@ -17,8 +17,10 @@ printed or logged.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import fnmatch
+import functools
 import itertools
 import json
 import os
@@ -199,6 +201,29 @@ class HeaderRemark(ReaderMayLift):
 class RootReference(str):
     """A hook or manifest names the root of the repository, so it can use every file in it."""
 
+
+# What is in such a folder can show an attack in order to detect or explain it.
+INERT_FOLDER = r"(?:__tests__|tests?|test[-_]?data|specs?|fixtures?|examples?|samples?|docs?|documentation)"
+INERT_FOLDER_RE = re.compile(INERT_FOLDER, re.IGNORECASE)
+IN_INERT_FOLDER = rf"(?:(?<![\w.-]){INERT_FOLDER}[/\\]|[/\\]{INERT_FOLDER}(?![\w.-])|[\"'`]{INERT_FOLDER}[\"'`](?!\s*:))"
+IN_INERT_FOLDER_RE = re.compile(IN_INERT_FOLDER, re.IGNORECASE)
+# A line of a script that starts or loads something from such a folder.
+STARTS_FROM_INERT_FOLDER_RE = re.compile(
+    r"(?:(?:^|[\s;&|(\"'`=])(?:ba|z|da|k)?sh"
+    r"|\b(?:source|exec\w*|eval|python[\d.]*|node|deno|bun|tsx|ruby|perl|php|npx|uvx|uv run|sudo|env|nohup|xargs)"
+    r"|\b(?:import\w*|from|require\w*|runpy|run_path|subprocess|popen|system|spawn\w*|fork|dlopen|cdll)"
+    r"|(?:^|[;&|({]|\bthen|\bdo)\s*\.)"
+    rf"(?![\w-])[^#\n]{{0,120}}?{IN_INERT_FOLDER}"
+    rf"|^\s*[\"']?(?:[$.~/][^\s\"']*)?(?<![\w-]){INERT_FOLDER}/[^\s\"']+[\"']?(?:\s*$|\s+[-\"'$&|>])"
+    rf"|(?:\b(?:from|import|cd|pushd)|-m)\s+{INERT_FOLDER}(?![\w-])",
+    re.IGNORECASE,
+)
+COMMENT_START_RE = re.compile(r"\s*(?:#(?!!)|//|/\*|\*(?:[\s/]|$)|--\s|<!--)")
+# These fields of a header or a manifest only tell something. Nothing is started or loaded from them.
+TOLD_NOT_LOADED = frozenset(
+    {"name", "description", "when_to_use", "argument-hint", "homepage", "repository", "keywords", "tags", "category"}
+)
+WEB_ADDRESS_RE = re.compile(r"https?://[^\s;&|\"'`$()<>]+")
 
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # Git knows this one without having it
 PROSE_EXTENSIONS = (".md", ".mdx", ".txt", ".rst")
@@ -1349,6 +1374,22 @@ def _same(path: str) -> str:
     return unicodedata.normalize("NFC", path).lower()
 
 
+@functools.lru_cache(maxsize=4)
+def _spellings(repo_dir: Path, commit: str) -> dict[str, set[str]]:
+    """Return all files and folders of a commit by what macOS disks take for the same name."""
+    found: dict[str, set[str]] = {}
+    for _mode, _obj_type, path in _parse_ls_tree_z(git("ls-tree", "-r", "-z", commit, cwd=repo_dir, text=False).stdout):
+        while path and path not in found.setdefault(_same(path), set()):
+            found[_same(path)].add(path)
+            path = posixpath.dirname(path)
+    return found
+
+
+def _as_spelled(repo_dir: Path, commit: str, path: str) -> set[str]:
+    """Return a path and everything in the commit that a disk which ignores case takes for it."""
+    return {path, *_spellings(repo_dir, commit).get(_same(path), ())}
+
+
 def _is_within_subpath(path: str, subpath: str) -> bool:
     if not subpath:
         return True
@@ -1359,8 +1400,10 @@ def _check_path_ancestors(repo_dir: Path, commit: str, path: str, label: str) ->
     if not path:
         return []
     parts = path.split("/")
-    ancestors = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
-    proc = git("ls-tree", "-z", commit, "--", *ancestors, cwd=repo_dir, text=False)
+    ancestors = {
+        spelled for i in range(1, len(parts) + 1) for spelled in _as_spelled(repo_dir, commit, "/".join(parts[:i]))
+    }
+    proc = git("ls-tree", "-z", commit, "--", *sorted(ancestors), cwd=repo_dir, text=False)
     reasons: list[str] = []
     for mode, _obj_type, anc_path in _parse_ls_tree_z(proc.stdout):
         if mode == "120000":
@@ -1461,10 +1504,10 @@ def _collect_symlink_targets_and_check_ancestors(
                 reasons.extend(
                     _check_path_ancestors(repo_dir, commit, resolved, "external symlink target")
                 )
-                if resolved not in external_targets:
-                    external_targets.add(resolved)
-                    if resolved not in visited_roots:
-                        pending_roots.append(resolved)
+                for spelled in _as_spelled(repo_dir, commit, resolved) - external_targets:
+                    external_targets.add(spelled)
+                    if spelled not in visited_roots:
+                        pending_roots.append(spelled)
     return external_targets, reasons
 
 
@@ -1613,6 +1656,7 @@ def _collect_manifest_referenced_paths(
         found_json: list[str] = []
         for text in raw_values:
             cands, cand_reasons = _extract_candidate_paths(text, base_dirs)
+            cands = {spelled for cand in cands for spelled in _as_spelled(repo_dir, commit, cand)}
             for cand in cands:
                 reasons.extend(
                     _check_path_ancestors(repo_dir, commit, cand, "manifest-referenced path")
@@ -2065,7 +2109,13 @@ def read_plugin_diff(repo_dir: Path, old_sha: str, new_sha: str, subpath: str) -
                 path for path in paths
                 if _is_within_subpath(path, subpath) or any(_is_within_subpath(_same(path), used) for used in outside)
             ]
-        scope.extend(["--", *sorted({subpath, *external_targets, *manifest_ref_paths, *files[old_sha], *files[new_sha]})])
+        named = {subpath, *external_targets, *manifest_ref_paths}
+        # Only what those do not cover already. A plugin can have more files than a command line takes.
+        others = {
+            path for paths in files.values() for path in paths
+            if not any(_is_within_subpath(path, covered) for covered in named)
+        }
+        scope.extend(["--", *sorted(named | others)])
     entries = parse_diff_raw_z(git("diff", "--raw", "--no-renames", "-z", *scope, cwd=repo_dir, text=False).stdout)
     # The clone has no file contents yet. This fetches those of all changed files at once, not one by one later.
     git("diff", "--numstat", "--no-renames", *scope, cwd=repo_dir, text=False)
@@ -2141,9 +2191,87 @@ def can_start_old_files(repo_dir: Path, old_sha: str, new_sha: str, subpath: str
             b"" if entry.status == gone else _header(_read_git_blob(repo_dir, commit, entry.path))
             for commit, gone in ((old_sha, "A"), (new_sha, "D"))
         )
-        if old != new and new:
+        if old != new and entry.status != "D":  # Without its header, a text can lose a limit.
             return True
     return False
+
+
+def _loads_what_it_names(rel_path: str) -> bool:
+    """Return whether a harness starts or loads what this file names."""
+    *folders, base = _same(rel_path).split("/")
+    return (
+        base in HOOK_AND_CONFIG_REF_FILENAMES | {"plugin.json", "marketplace.json", "gemini-extension.json"}
+        or base.endswith(".mcp.json")
+        or (base.endswith(".json") and "hooks" in folders)
+    )
+
+
+def _loaded_texts(obj: object) -> list[str]:
+    """Return all texts of a JSON file but those that only tell something."""
+    if isinstance(obj, dict):
+        told = {
+            key for key, value in obj.items()
+            if key in TOLD_NOT_LOADED
+            and (isinstance(value, str) or isinstance(value, list) and all(isinstance(item, str) for item in value))
+        }
+        return [text for key, value in obj.items() if key not in told for text in _loaded_texts(value)]
+    if isinstance(obj, list):
+        return [text for value in obj for text in _loaded_texts(value)]
+    return [obj] if isinstance(obj, str) else []
+
+
+def _names_inert_folder(path: str, raw: bytes, is_config: bool) -> list[str]:
+    """Return what in a file starts or loads something from a folder for tests, examples or documentation."""
+    # The search for the word alone is quick, and most lines do not have it.
+    lines = [line for line in raw.decode("utf-8", "replace").splitlines() if INERT_FOLDER_RE.search(line)]
+    if is_config:
+        with contextlib.suppress(CatalogError, ValueError, RecursionError):
+            # JSON can write any letter as a code, so its texts count and not its lines.
+            texts = [WEB_ADDRESS_RE.sub("", text) for text in _loaded_texts(_load_json_no_dupes(raw, path))]
+            return [text for text in texts if IN_INERT_FOLDER_RE.search(text) or INERT_FOLDER_RE.fullmatch(text.strip())]
+        return [line for line in lines if IN_INERT_FOLDER_RE.search(line)]
+    name = posixpath.basename(path).lower()
+    if not name.endswith(PROSE_EXTENSIONS) and name not in ALLOWED_EXTENSIONLESS_TEXT_FILES:
+        return [line for line in lines if not COMMENT_START_RE.match(line) and STARTS_FROM_INERT_FOLDER_RE.search(line)]
+    found, field = [], ""
+    for line in _header(raw).decode("utf-8", "replace").splitlines():
+        if line[:1].strip() and ":" in line:
+            field = line.split(":")[0].strip("\"' ").lower()
+        if field not in TOLD_NOT_LOADED and IN_INERT_FOLDER_RE.search(line):
+            found.append(line)
+    return found
+
+
+def starts_from_inert_folder(repo_dir: Path, old_sha: str, new_sha: str, subpath: str, diff: PluginDiff) -> list[str]:
+    """Return a reason for each change that starts a file from a folder for tests, examples or documentation (D462).
+
+    A person looks at it, always. Only plain ways to start a file are found here. The reader is told to look for all
+    others, and its "unclear" makes the plugin wait just the same. The repository's own CI starts nothing on a user's
+    machine, so it is left out.
+    """
+    reasons = []
+    used = [_same(path) for path in diff.manifest_ref_paths]
+    for entry in diff.entries:
+        rel_path = entry.path[len(subpath) :].lstrip("/")
+        if entry.status == "D" or entry.new_mode not in {"100644", "100755"}:
+            continue
+        if not subpath and (_is_repository_only(rel_path) or rel_path.startswith(".github/workflows/")):
+            continue
+        if any(map(INERT_FOLDER_RE.fullmatch, rel_path.split("/")[:-1])):
+            if any(_is_within_subpath(_same(entry.path), path) for path in used):
+                reasons.append(f"a manifest, hook or server setting uses a file for tests, examples or documentation: {entry.path}")
+            continue
+        is_config = _loads_what_it_names(rel_path) or (
+            entry.path.lower().endswith(".json") and any(_is_within_subpath(_same(entry.path), path) for path in used)
+        )
+        old = b"" if entry.status == "A" else _read_git_blob(repo_dir, old_sha, entry.path)
+        known = set(_names_inert_folder(entry.path, old, is_config))
+        for text in _names_inert_folder(entry.path, _read_git_blob(repo_dir, new_sha, entry.path), is_config):
+            if text not in known:
+                shown = text_verdicts.quoted(text.strip())
+                reasons.append(f"{entry.path} now starts something from a folder for tests, examples or documentation: {shown}")
+                break
+    return reasons
 
 
 def inspect_plugin_diff(
@@ -2156,7 +2284,8 @@ def inspect_plugin_diff(
     try:
         diff = read_plugin_diff(repo_dir, old_sha, new_sha, subpath)
         diff_reasons = _evaluate(repo_dir, old_sha, new_sha, subpath, diff, diff.entries)
-        return [*diff.unchecked, *diff_reasons]
+        inert = starts_from_inert_folder(repo_dir, old_sha, new_sha, subpath, diff) if diff_reasons else []
+        return [*diff.unchecked, *inert, *diff_reasons]
     # Upstream JSON that is nested deeply enough raises RecursionError.
     except (CatalogError, subprocess.CalledProcessError, OSError, ValueError, RecursionError) as exc:
         return [f"diff guard failed closed: {exc}"]
