@@ -4,7 +4,7 @@ description: Pinned plugin, skill, and uniform MCP catalog for dotfiles-v2
 dependencies:
   apm:
     # 10000x-engineer
-    - jsnnmsc/10000x-engineer#513df179ab2d1e58dba8223ef157f6cabdef3a26
+    - jsnnmsc/10000x-engineer#39585864c8a5f57629f9aff7cfe5d4253b3a631d
     # clangd-lsp
     - anthropics/claude-plugins-official/plugins/clangd-lsp#c9308d8f85c0dd11919e9c9620743e5246980241
     - git: https://github.com/openai/codex-plugin-cc
