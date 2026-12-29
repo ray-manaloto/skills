@@ -117,6 +117,8 @@ def owner_events(path, session):
                 timestamp = row["timestamp"]
                 fmt = "%Y-%m-%dT%H:%M:%S.%f%z" if "." in timestamp else "%Y-%m-%dT%H:%M:%S%z"
                 moment = datetime.strptime(timestamp, fmt)
+                if moment.tzinfo is None:
+                    raise ValueError("owner timestamp has no time zone")
                 yield dict(timestamp=timestamp, timeMs=round(moment.timestamp() * 1000), **record)
     if not saw_message:
         raise Refusal("session transcript has no saved conversation")

@@ -327,9 +327,10 @@ class PlanTest(unittest.TestCase):
             (event,) = checkpoint.owner_events(path, "old")
             self.assertEqual(event["timestamp"], stamp)
             self.assertEqual(event["timeMs"], 1735729200000)
-        path.write_text(json.dumps(dict(row, timestamp="2025-01-01T11:00:00")))
-        with self.assertRaises(ValueError):
-            list(checkpoint.owner_events(path, "old"))
+        for stamp in ("2025-01-01T11:00:00", "2025-01-01T11:00:00.000"):
+            path.write_text(json.dumps(dict(row, timestamp=stamp)))
+            with self.assertRaises(ValueError):
+                list(checkpoint.owner_events(path, "old"))
 
     def test_empty_or_header_only_transcript_stops_the_clear(self):
         path = Path("old.jsonl")
