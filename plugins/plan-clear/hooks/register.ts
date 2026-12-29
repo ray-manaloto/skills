@@ -27,8 +27,11 @@ type Cycle = {
 class Stop extends Error {}
 
 async function helper<T>($: EngineInterface, root: string, data: object): Promise<T> {
+  // Network inventory and installation each have an eight-minute inner
+  // deadline. Allow time for cancellation and Git to release its locks.
+  const long = 'mode' in data && (data.mode === 'prepare' || data.mode === 'apply')
   const proc = await $.process.run(['python3', '-IB', $.plugin.root + '/scripts'], {
-    cwd: root, stdin: JSON.stringify(data), timeoutMs: 'mode' in data && data.mode === 'apply' ? 600_000 : 120_000,
+    cwd: root, stdin: JSON.stringify(data), timeoutMs: long ? 600_000 : 120_000,
   })
   if (proc.exitCode !== 0 || proc.isStdoutTruncated) throw new Stop('checkpoint helper failed')
   const reply = JSON.parse(proc.stdout)
@@ -171,12 +174,16 @@ async function recover($: EngineInterface, c: Cycle, why: string) {
   finish($, c, why + ', ' + resume, true)
 }
 
+async function rememberSwap($: EngineInterface, c: Cycle, id: string) {
+  await $.store.set(key(id), 'waiting')
+  await $.store.set(key(c.old), c.tokens!)
+}
+
 async function seed($: EngineInterface, c: Cycle) {
   try {
     const id = await $.session.id()
     if (id === c.old || id !== c.fresh) throw new Stop('unexpected session after /clear')
-    await $.store.set(key(id), 'waiting')
-    await $.store.set(key(c.old), c.tokens!)
+    await rememberSwap($, c, id)
     if ((await $.prompt.read()).text !== '') throw new Stop('new draft after /clear')
     unchanged(c)
     c.phase = 'continuing'
@@ -185,15 +192,13 @@ async function seed($: EngineInterface, c: Cycle) {
   } catch (err) { await recover($, c, describe(err)) }
 }
 
-async function compare($: EngineInterface, c: Cycle, reason: string) {
+async function compare($: EngineInterface, c: Cycle, reason: string, tokens: number, after?: Inventory) {
   if (cycle !== c) return
-  const after = stop?.id === c.fresh ? stop?.inventory : undefined
   const lost = after && c.before ? missing(c.before, after) : ['inventory unavailable']
   const notice = !after ? ', task and cron inventory unavailable'
     : lost.length ? ', missing ' + lost.join(', ') : ', tasks and crons accounted for'
   try {
     if (await $.session.id() !== c.fresh) throw new Stop('session changed')
-    const tokens = (await $.session.usage()).context.tokens ?? 0
     if (reason === 'answer' && c.fresh && tokens > 0) await $.store.set(key(c.fresh), tokens)
     const result = { session: c.fresh, reason, tokens, ...after, missing: lost }
     await helper($, c.root, { mode: 'result', plan: c.receipt?.state.plan, name: c.receipt?.name, result })
@@ -202,7 +207,8 @@ async function compare($: EngineInterface, c: Cycle, reason: string) {
     if (tokens < 1) throw new Stop('first turn context measurement unavailable')
     finish($, c, c.receipt?.git.action + ', ' + c.tokens + ' → ' + tokens + ' tokens' + notice, !!lost.length)
   } catch (err) {
-    if (reason === 'answer') finish($, c, describe(err) + notice + ', previous conversation: /resume ' + c.old, true)
+    if (reason === 'answer' || reason === 'aborted')
+      finish($, c, describe(err) + notice + ', previous conversation: /resume ' + c.old, true)
     else await recover($, c, describe(err) + notice)
   }
 }
@@ -243,7 +249,21 @@ export const register: Register = (on, options) => {
       if (!c) return { text: 'No pending clear.' }
       // The user can leave a turn without a turn.complete event.
       if (c.phase === 'updating' || c.phase === 'continuing') abandon($, c, 'cancelled')
-      else c.changed = 'cancelled'
+      else {
+        c.changed = 'cancelled'
+        // After the swap, SessionStart can fail before seed is scheduled.
+        // While still queued, keep the guard in place to veto the swap.
+        if (c.phase === 'clearing') {
+          const id = await $.session.id()
+          if (id !== c.old && cycle === c && c.phase === 'clearing') {
+            c.fresh = id
+            let why = 'cancelled'
+            try { await rememberSwap($, c, id) }
+            catch { why += ', could not save growth limits' }
+            abandon($, c, why)
+          }
+        }
+      }
       return { text: 'Cancelling pending clear.' }
     }
     if (args && args !== 'dry-run') return { text: 'Usage: /plan-clear [dry-run|status|cancel]' }
@@ -327,14 +347,20 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.complete', async ($, e, next) => {
+    const completed = stop
     const result = await next(e)
     if (e.agentId) return result
     const c = cycle
     const id = await $.session.id()
     if (c?.phase === 'continuing' && c.fresh === id) {
       c.phase = 'comparing'
+      // The next turn can start and even finish before the idle callback.
+      const after = completed?.id === id ? completed.inventory : undefined
+      let tokens = 0
+      try { tokens = (await $.session.usage()).context.tokens ?? 0 }
+      catch { /* Still record the inventory and report the missing measurement. */ }
       $.clock.after(100, async () => {
-        await compare($, c, e.reason)
+        await compare($, c, e.reason, tokens, after)
         await checkpoint($, false)
       })
     } else if (c?.phase === 'updating' && c.old === id) {

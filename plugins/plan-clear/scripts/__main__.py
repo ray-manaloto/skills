@@ -7,6 +7,7 @@ import re
 import secrets
 import stat
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -83,20 +84,29 @@ def owner_events(path, session):
             row = json.loads(line)
             if row.get("isSidechain") or row.get("isMeta") or row.get("isCompactSummary"):
                 continue
-            if row.get("type") not in ("assistant", "user"):
+            kind = row.get("type")
+            if kind == "attachment":
+                # A prompt queued during a tool step can be consumed as an
+                # attachment. Ignore injected reminders and background deliveries.
+                source = row["attachment"]
+                if source.get("type") != "queued_command" or source.get("humanTurn") is not True:
+                    continue
+                content = source["prompt"]
+            elif kind in ("assistant", "user"):
+                source = row
+                content = row["message"]["content"]
+            else:
                 continue
             saw_message = True
-            content = row["message"]["content"]
             blocks = content if isinstance(content, list) else []
-            if row.get("type") == "assistant":
+            if kind == "assistant":
                 questions.update(
                     b["id"]
                     for b in blocks
                     if b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion"
                 )
-            if row.get("type") != "user":
                 continue
-            origin = (row.get("origin") or {}).get("kind", row.get("turnOrigin"))
+            origin = (source.get("origin") or {}).get("kind", source.get("turnOrigin"))
             record = {}
             if origin in (None, "human", "bridge", "sdk", "composer"):
                 texts = (
@@ -104,6 +114,13 @@ def owner_events(path, session):
                     if isinstance(content, str)
                     else [b["text"] for b in blocks if b["type"] == "text"]
                 )
+                # The CLI stores the person's words separately from the tool
+                # error. Never interpret a tool's failure text as an instruction.
+                if row.get("feedbackTyped") is True:
+                    feedback = row.get("userFeedback")
+                    if not isinstance(feedback, str):
+                        raise Refusal("cannot verify typed feedback")
+                    texts.append(feedback)
                 if texts:
                     record["messages"] = texts
             answers = [
@@ -131,7 +148,7 @@ def owner_events(path, session):
         raise Refusal("session transcript has no saved conversation")
 
 
-def pull_requests(remote):
+def pull_requests(remote, deadline=None):
     url = git("remote", "get-url", remote)
     match = re.fullmatch(
         r"(?:https?://(?:[^/@]+@)?|ssh://git@|git@)github\.com[:/]([\w.-]+/[\w.-]+?)(?:\.git)?/?", url
@@ -139,7 +156,14 @@ def pull_requests(remote):
     if not match:
         return {"source": "non-GitHub remote", "open": None}
     pages = json.loads(
-        run("gh", "api", "--paginate", "--slurp", f"repos/{match[1]}/pulls?state=open&per_page=100")
+        run(
+            "gh",
+            "api",
+            "--paginate",
+            "--slurp",
+            f"repos/{match[1]}/pulls?state=open&per_page=100",
+            deadline=deadline,
+        )
     )
     if not isinstance(pages, list) or not pages:
         raise Refusal("missing GitHub pull request inventory")
@@ -213,6 +237,7 @@ def handle(request):
         return {}
     if mode != "prepare":
         raise Refusal("unknown operation")
+    deadline = time.monotonic() + 480
     session = request["session"]
     events = list(owner_events(Path(request["transcript"]), session))
     latest = max((event["timeMs"] for event in events), default=0)
@@ -230,12 +255,12 @@ def handle(request):
             or state["updated"] < proof["asked"]
         ):
             raise Refusal("plan update not confirmed")
-    git_state = worktree.preview()
+    git_state = worktree.preview(deadline)
     result = {"state": state, "git": git_state, "stale": latest > state["updated"]}
     if result["stale"]:
         result["marker"] = "plan-clear-" + secrets.token_hex(12)
         return result
-    prs = pull_requests(git_state["remote"])
+    prs = pull_requests(git_state["remote"], deadline)
     result["prs"] = prs["source"]
     if not request["dry"]:
         name = "clear-" + secrets.token_hex(16) + ".json"

@@ -14,7 +14,7 @@ class Refusal(Exception):
 def run(*args, stdin=None, deadline=None):
     timeout = 30 if deadline is None else deadline - time.monotonic()
     if timeout < 30:
-        raise Refusal("not enough time left for a worktree update")
+        raise Refusal("not enough time left to check or update the worktree")
     try:
         with subprocess.Popen(
             args,
@@ -39,7 +39,7 @@ def run(*args, stdin=None, deadline=None):
                     result.wait(timeout=15)
                 except subprocess.TimeoutExpired:
                     result.kill()
-                if deadline is not None:
+                if args[:2] in (("git", "merge"), ("git", "reset"), ("git", "update-index")):
                     raise Refusal("Git update interrupted")
                 raise
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
@@ -94,21 +94,39 @@ def clean():
     return ref, git("rev-parse", "--verify", "HEAD")
 
 
-def remote_heads(remote):
+def check_destinations(ref, remotes):
+    # A branch can point straight at a URL that 'git remote' never lists.
+    # Inspect only the relevant values, including all configured merge refs.
+    branch = "branch." + ref[11:]
+    keys = {branch + ".remote", branch + ".pushremote", "remote.pushdefault", branch + ".merge"}
+    configured = git("config", "--null", "--list", "--name-only").split("\0")
+    for key in keys.intersection(configured):
+        values = git("config", "--null", "--get-all", key).split("\0")[:-1]
+        if key == branch + ".merge":
+            if any(not value.startswith("refs/heads/") for value in values):
+                raise Refusal("unchecked branch merge ref")
+        elif any(value not in remotes for value in values):
+            raise Refusal("unchecked branch remote or push destination")
+
+
+def remote_refs(remote, deadline):
     if git("remote", "get-url", "--push", "--all", remote) != git("remote", "get-url", remote):
         raise Refusal("separate push destination cannot be checked safely")
-    heads = {}
+    refs = {}
     default = None
-    for line in git("ls-remote", "--symref", "--", remote, "HEAD", "refs/heads/*").splitlines():
+    for line in git("ls-remote", "--symref", "--", remote, deadline=deadline).splitlines():
         value, ref = line.split("\t")
         if value.startswith("ref: "):
-            default = value[5:]
-        elif ref.startswith("refs/heads/"):
-            heads[ref] = value
-    return heads, default
+            if ref == "HEAD" and value.startswith("ref: refs/heads/"):
+                default = value[5:]
+        elif ref.startswith("refs/"):
+            # Include tag, pull request and other published tips. Git advertises
+            # a peeled tag after its object. Only the real ref name is fetchable.
+            refs[ref.removesuffix("^{}")] = value
+    return refs, default
 
 
-def ensure_objects(remote, refs):
+def ensure_objects(remote, refs, deadline):
     # No tracking ref, FETCH_HEAD, tags, pruning or submodule updates, even with
     # custom fetch refspecs. An unknown tip makes the publication check fail.
     check = git("cat-file", "--batch-check=%(objecttype)", stdin="\n".join(refs.values()) + "\n")
@@ -126,25 +144,27 @@ def ensure_objects(remote, refs):
             "--",
             remote,
             stdin="\n".join(missing) + "\n",
+            deadline=deadline,
         )
 
 
-def publication(ref):
+def publication(ref, deadline):
     remotes = git("remote").splitlines()
     if not remotes or ("origin" not in remotes and len(remotes) > 1):
         raise Refusal("no unambiguous upstream remote")
     remote = "origin" if "origin" in remotes else remotes[0]
     if any(name.startswith("-") for name in remotes):
         raise Refusal("unsupported remote name")
+    check_destinations(ref, remotes)
     known = git("for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/").splitlines()
     targets, base = {}, None
     for name in remotes:
-        heads, default = remote_heads(name)
-        if ref in heads or any(line.startswith(f"refs/remotes/{name}/{ref[11:]} ") for line in known):
+        refs, default = remote_refs(name, deadline)
+        if ref in refs or any(line.startswith(f"refs/remotes/{name}/{ref[11:]} ") for line in known):
             raise Refusal("pushed branch")
-        targets[name] = heads
+        targets[name] = refs
         if name == remote:
-            base = "refs/heads/main" if "refs/heads/main" in heads else default
+            base = "refs/heads/main" if "refs/heads/main" in refs else default
     if not base or base not in targets[remote]:
         raise Refusal("upstream has no main or default branch")
     fingerprint = hashlib.sha256(repr((remote, base, targets, known)).encode()).hexdigest()
@@ -183,11 +203,13 @@ def check_paths(head, new):
             raise Refusal("update would overwrite an ignored path")
 
 
-def preview():
+def preview(deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + 480
     ref, head = clean()
-    remote, base, targets, known, fingerprint = publication(ref)
+    remote, base, targets, known, fingerprint = publication(ref, deadline)
     target = targets[remote][base]
-    ensure_objects(remote, {base: target})
+    ensure_objects(remote, {base: target}, deadline)
     behind, ahead = map(int, git("rev-list", "--left-right", "--count", f"{target}...{head}").split())
     if ahead:
         try:
@@ -199,9 +221,9 @@ def preview():
         # Even a single published commit beneath an unpushed tip forbids replay.
         first = git("rev-list", "--reverse", f"{target}..{head}").splitlines()[0]
         tips = {line.split()[1] for line in known}
-        for name, heads in targets.items():
-            ensure_objects(name, heads)
-            tips.update(heads.values())
+        for name, refs in targets.items():
+            ensure_objects(name, refs, deadline)
+            tips.update(refs.values())
         if not git(
             "rev-list", "--max-count=1", "--stdin", stdin=first + "\n" + "".join(f"^{t}\n" for t in tips)
         ):
@@ -240,7 +262,7 @@ def apply(state):
     # The engine allows ten minutes for this call, including all preflight checks.
     deadline = time.monotonic() + 480
     ref = "refs/heads/" + state["branch"]
-    if publication(ref)[-1] != state["publication"]:
+    if publication(ref, deadline)[-1] != state["publication"]:
         raise Refusal("remote branches changed since the preview")
     check_paths(state["head"], state["new"])
     if state["action"] == "rebase":
@@ -259,6 +281,8 @@ def apply(state):
     elif state["action"] == "rebase":
         # Install the exact conflict-checked replay. --keep refuses local edits,
         # unlike a hard reset. No other branch moves and no stash is needed.
+        # Read-only status does not persist a changed stat cache for a clean file.
+        git("update-index", "--refresh", deadline=deadline)
         git("reset", "--keep", state["new"], deadline=deadline)
     if clean() != (ref, state["new"]):
         raise Refusal("could not verify the updated worktree")

@@ -141,6 +141,97 @@ class WorktreeTest(unittest.TestCase):
         self.commit(Path.cwd(), "mine", "two\n")
         self.refused("pushed commit")
 
+    def test_unchecked_push_destinations_stop_even_a_fast_forward(self):
+        elsewhere = self.top / "published.git"
+        self.git("clone", "--bare", ".", elsewhere)
+        self.assertEqual(self.git("-C", elsewhere, "rev-parse", "wt/test"), self.git("rev-parse", "HEAD"))
+        for key in ("branch.wt/test.pushRemote", "remote.pushDefault", "branch.wt/test.remote"):
+            with self.subTest(key=key):
+                self.git("config", key, elsewhere.as_uri())
+                self.refused("unchecked")
+                self.git("config", "--unset", key)
+
+    def test_publication_settings_rechecked_before_apply(self):
+        state = worktree.preview()
+        self.git("config", "branch.wt/test.pushRemote", "unlisted")
+        with self.assertRaisesRegex(worktree.Refusal, "unchecked"):
+            worktree.apply(state)
+        self.assertEqual(self.git("rev-parse", "HEAD"), state["head"])
+
+    def test_unchecked_merge_ref_stops_replay(self):
+        self.commit(Path.cwd(), "mine", "local")
+        self.git("config", "branch.wt/test.merge", "refs/custom/review")
+        self.refused("unchecked")
+
+    def test_published_ancestor_in_remote_tags_and_pull_requests(self):
+        self.commit(Path.cwd(), "mine", "published")
+        head = self.git("rev-parse", "HEAD")
+        self.git("tag", "-a", "release", "-m", "release", head)
+        self.commit(Path.cwd(), "mine", "local")
+        for ref in ("refs/tags/release", "refs/tags/light", "refs/pull/13/head"):
+            with self.subTest(ref=ref):
+                source = "refs/tags/release" if ref.endswith("release") else head
+                self.git("-C", self.source, "fetch", "--no-tags", Path.cwd(), f"{source}:{ref}")
+                self.assertEqual(self.git("-C", self.source, "rev-parse", ref + "^{}"), head)
+                self.refused("pushed commit")
+                self.git("-C", self.source, "update-ref", "-d", ref)
+
+    def test_fetching_a_tagged_remote_tip_never_installs_a_ref(self):
+        if not self.has_replay_preview():
+            self.skipTest("needs Git replay preview")
+        self.commit(Path.cwd(), "mine", "local")
+        release = self.git("-C", self.source, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "release")
+        self.git("-C", self.source, "tag", "-a", "release", "-m", "release", release)
+        before = self.git("for-each-ref")
+        state = worktree.preview()
+        self.assertEqual(state["action"], "rebase")
+        self.assertEqual(self.git("for-each-ref"), before)
+
+    def test_only_remote_head_names_the_default_branch(self):
+        self.git("-C", self.source, "branch", "-m", "trunk")
+        self.git("-C", self.source, "branch", "maintenance", "HEAD^")
+        self.git("-C", self.source, "symbolic-ref", "refs/heads/zz", "refs/heads/maintenance")
+        state = worktree.preview()
+        self.assertEqual(state["upstream"], "origin/trunk")
+        self.assertEqual(state["action"], "fast-forward")
+
+    def test_rebase_refreshes_clean_stat_data_but_preserves_real_edits(self):
+        if not self.has_replay_preview():
+            self.skipTest("needs Git replay preview")
+        self.commit(Path.cwd(), "mine", "local")
+        state = worktree.preview()
+        Path("base").write_text("draft\n")
+        with self.assertRaisesRegex(worktree.Refusal, "dirty"):
+            worktree.apply(state)
+        self.assertEqual(Path("base").read_text(), "draft\n")
+        Path("base").write_text("original\n")
+        os.utime("base", (1, 1))
+        worktree.apply(state)
+        self.assertEqual(self.git("rev-parse", "HEAD"), state["new"])
+        self.assertEqual(Path("base").read_text(), "new\n")
+
+    def test_remote_inventory_can_take_longer_than_local_commands(self):
+        self.commit(Path.cwd(), "mine", "local")
+        launch = subprocess.Popen
+        limits = {}
+
+        def measure(args, **kwargs):
+            proc = launch(args, **kwargs)
+            communicate = proc.communicate
+
+            def timed(*values, timeout):
+                limits[args[1]] = timeout
+                return communicate(*values, timeout=timeout)
+
+            proc.communicate = timed
+            return proc
+
+        with patch("worktree.subprocess.Popen", side_effect=measure):
+            worktree.preview()
+        self.assertGreater(limits["ls-remote"], 30)
+        self.assertGreater(limits["fetch"], 30)
+        self.assertEqual(limits["status"], 30)
+
     def test_detached(self):
         self.git("switch", "--detach")
         self.refused("detached")
@@ -366,6 +457,52 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(result["answer"], answer)
         with self.assertRaises(worktree.Refusal):
             list(checkpoint.owner_events(path, "wrong"))
+
+    def test_human_queued_during_a_tool_step(self):
+        text = "  keep  the new request intact\n"
+        queued = {
+            "type": "queued_command",
+            "humanTurn": True,
+            "commandMode": "prompt",
+            "origin": {"kind": "human"},
+            "prompt": text,
+        }
+        row = {"type": "attachment", "timestamp": "2025-01-01T11:00:00.005Z", "attachment": queued}
+        rows = [
+            {"type": "assistant", "message": {"content": []}},
+            dict(row, isSidechain=True),
+            dict(row, isMeta=True),
+            dict(row, attachment=dict(queued, origin={"kind": "plugin"})),
+            dict(row, attachment=dict(queued, type="nested_memory")),
+            row,
+            dict(row, attachment=dict(queued, prompt=[{"type": "text", "text": text}])),
+        ]
+        path = Path("old.jsonl")
+        path.write_text("".join(json.dumps(item) + "\n" for item in rows))
+        self.assertEqual([e["messages"] for e in checkpoint.owner_events(path, "old")], [[text], [text]])
+        os.utime(self.task, (1, 1))
+        with patch.object(worktree, "preview", return_value={"remote": "origin"}):
+            request = {"mode": "prepare", "session": "old", "transcript": str(path), "dry": True}
+            self.assertTrue(checkpoint.handle(request)["stale"])
+
+    def test_typed_rejection_feedback_without_generic_tool_errors(self):
+        feedback = "Please  leave the file alone\n"
+        error = {"type": "tool_result", "tool_use_id": "w", "is_error": True, "content": "error"}
+        row = {"type": "user", "timestamp": "2025-01-01T11:00:00Z", "message": {"content": [error]}}
+        rejected = dict(
+            row,
+            feedbackTyped=True,
+            holdsPersonsWords=True,
+            userFeedback=feedback,
+            toolDenialKind="user-rejected",
+            permissionDecision={"decision": "reject", "source": "user_reject"},
+        )
+        path = Path("old.jsonl")
+        rows = [row, dict(row, toolUseResult="error"), rejected]
+        path.write_text("".join(json.dumps(item) + "\n" for item in rows))
+        (event,) = checkpoint.owner_events(path, "old")
+        self.assertEqual(event["messages"], [feedback])
+        self.assertEqual(event["timeMs"], 1735729200000)
 
     def test_multiple_answers_in_one_message(self):
         calls = [{"type": "tool_use", "name": "AskUserQuestion", "id": key} for key in ("a", "b")]

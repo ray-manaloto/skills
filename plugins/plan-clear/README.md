@@ -44,10 +44,15 @@ API tested on 2.1.358, Python 3, Git and, for GitHub remotes, authenticated
   plugin asks once for a short append to `progress.md`. It verifies the old
   contents and a fresh closing marker before proceeding. If Claude needs
   permission to edit, the plugin waits for your decision. It never writes
-  `task_plan.md` or its attestation.
+  `task_plan.md` or its attestation. The freshness check includes human
+  prompts queued during tool calls and feedback typed when declining one.
 - The plugin checks all configured remotes for publication. It targets
   `main` on `origin`, falling back to the remote's default branch or the
-  sole remote. It fast-forwards a branch with no local commits. For local
+  sole remote. A branch configured with an unchecked URL instead of a named
+  remote stops the update. The plugin checks advertised refs, including
+  tags and pull requests. With local commits it may fetch missing histories.
+  Network checks share an eight-minute budget per preparation or update.
+  The plugin fast-forwards a branch with no local commits. For local
   commits, Git replays each one in memory before `reset --keep` installs
   the checked result. Conflicts, dirty or detached worktrees, published
   history, ambiguous or incomplete history, path removals, submodule changes,
@@ -59,8 +64,9 @@ API tested on 2.1.358, Python 3, Git and, for GitHub remotes, authenticated
 - The first finished continuation is checked against the prior background
   task and session cron lists. The plugin reports missing IDs and compares
   cron schedules and prompts. It does not restart missing jobs. If the
-  continuation fails, it tries to restore the old conversation when idle and
-  otherwise gives the old ID for `/resume`. If Claude answered but recording
+  continuation fails or the model refuses, it tries to restore the old
+  conversation when idle. A user interruption stays in the new conversation
+  with the old ID for `/resume`. If Claude answered but recording
   or checking the result failed, the answer stays visible with a warning.
   A completed Git update stays in place even if a later step stops.
 
@@ -92,9 +98,16 @@ there counts from its size just before the clear.
 In a short trial in Claude Code 2.1.358 with the existing plugins and
 hooks, three manual clears in auto permission mode reduced context from
 50,470 to 45,655, 51,293 to 45,688 and 51,380 to 45,718 tokens. The trial
-used a one-token minimum so it could run in six turns. The default leaves
-more than three times the largest observed short-turn growth (5,692 tokens)
-between clears. Long sessions may behave differently.
+used a one-token minimum so it could run in six turns. The largest growth
+between a continuation and the next clear was 5,692 tokens in that profile.
+
+On a Mac with the usual plugins, rules and tools, the first answer after
+a clear averaged 65,468 tokens of context. Three manual clears took about
+19 seconds each and freed 5,322 to 6,399 tokens each. Clearing saves more
+when context has grown well beyond your profile's starting size. The
+20,000-token growth default leaves room for more than three times the
+largest short-turn growth in either trial (6,395 tokens on the Mac).
+Long sessions may behave differently.
 
 ## Development
 
