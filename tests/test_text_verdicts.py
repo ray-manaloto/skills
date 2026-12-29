@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
@@ -191,7 +192,9 @@ class TextVerdictTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.git("rm", "-qr", "--ignore-unmatch", "commands")
                 self.old = self.commit({"a.md": f"{name}\n", **({} if old is None else {"commands/x.md": old})})
-                self.assertEqual(self.cleared(self.commit({"commands/x.md": new}))[0], clears)
+                # With a YAML parser, as on GitHub. Without one, any new header waits.
+                with mock.patch.object(cb, "_load_yaml_no_dupes", return_value={"description": "x"}):
+                    self.assertEqual(self.cleared(self.commit({"commands/x.md": new}))[0], clears)
         self.git("rm", "-q", "commands/x.md")
         self.old = self.git("rev-parse", "HEAD")
         self.assertEqual(self.cleared(self.commit({"a.md": "gone\n"})), (True, ["a.md", "commands/x.md"]))
@@ -221,7 +224,8 @@ class TextVerdictTests(unittest.TestCase):
         self.assertEqual(self.cleared(self.commit({path: '{"version": "1.0.0", "version": "1.0.1"}'})), (False, []))
         (self.repo / path).write_text('{"version": "1.0.1"}', encoding="utf-8")
         (self.repo / path).chmod(0o755)
-        self.assertEqual(self.cleared(self.commit({})), (False, []))
+        reasons = cb.inspect_plugin_diff(self.repo, self.old, self.commit({}), "")
+        self.assertIn(f"executable file mode (100755) touched: {path}", reasons)
 
     def test_answers_from_pc_count_only_for_requests_of_this_job(self) -> None:
         request = self.request({"a.md": "one\nmore\n"})
