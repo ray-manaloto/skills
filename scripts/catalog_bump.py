@@ -208,6 +208,8 @@ ALLOWED_DIFF_STATES = frozenset(
 )
 SPECIAL_GIT_MODES = frozenset({"120000", "160000"})
 SKILL_HEADER_RE = re.compile(rb"\A---[ \t]*\r?\n.*?^---[ \t]*(?:\r?\n|\Z)", re.DOTALL | re.MULTILINE)
+VERSIONED_MANIFESTS = frozenset({"plugin.json", "marketplace.json", "gemini-extension.json", "package.json"})
+VERSION_NUMBER_RE = re.compile(r"v?\d[\w.+-]{0,60}", re.ASCII)
 FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z_][\w-]*):(?:\s*(.*))?$")
 FORBIDDEN_FRONTMATTER_KEY_RE = re.compile(
     r"^[ \t]*(hooks|mcpservers|mcp_servers|mcp-servers|permissionmode)[ \t]*:",
@@ -1141,6 +1143,7 @@ def _check_frontmatter(
     *,
     require_frontmatter: bool,
     header_unchanged: bool = False,
+    same_header: bool = False,
 ) -> str | None:
     # Reject bare CR or YAML 1.1 line separators anywhere before splitting so
     # alternate parsers cannot split a line into a hidden frontmatter block.
@@ -1194,6 +1197,8 @@ def _check_frontmatter(
         parsed = _load_yaml_no_dupes(fm_text, path)
     except CatalogError as exc:
         return str(exc)
+    if parsed is None and same_header:
+        return None  # The change is in the text below, which the reader on a machine without PyYAML must see, too.
     if parsed is None:
         return f"{path}: full YAML parser (PyYAML) unavailable; cannot approve for auto-merge"
     if not isinstance(parsed, dict):
@@ -1266,6 +1271,53 @@ def _has_same_header(repo_dir: Path, old_sha: str, new_sha: str, path: str) -> b
     return bool(old and new) and old[0] == new[0]
 
 
+def _header(raw: bytes) -> bytes:
+    """Return the header of a text with all that comes before it, or all of the text if the header does not end."""
+    text = raw.lstrip(b"\xef\xbb\xbf \t\r\n")
+    if not text.startswith(b"---"):
+        return b""
+    found = SKILL_HEADER_RE.match(text)
+    return raw[: len(raw) - len(text) + found.end()] if found else raw
+
+
+def _changes_header(repo_dir: Path, old_sha: str, new_sha: str, entry: DiffEntry) -> bool:
+    """Return True if a text gets a new header, another one, or loses its own.
+
+    A header holds settings, not text. Without it, a command can lose a limit such as "only the user may start this".
+    """
+    if entry.status == "D":
+        return False
+    old = b"" if entry.status == "A" else _header(_read_git_blob(repo_dir, old_sha, entry.path))
+    return old != _header(_read_git_blob(repo_dir, new_sha, entry.path))
+
+
+def _only_version_changed(repo_dir: Path, old_sha: str, new_sha: str, entry: DiffEntry) -> bool:
+    """Return True if nothing but plain version numbers changed in a manifest."""
+    if (entry.status, entry.old_mode, entry.new_mode) != ("M", "100644", "100644"):
+        return False
+    if posixpath.basename(entry.path).lower() not in VERSIONED_MANIFESTS:
+        return False
+
+    def without_version(obj: object) -> object:
+        if not isinstance(obj, dict) or not isinstance(obj.get("version"), str) or not VERSION_NUMBER_RE.fullmatch(obj["version"]):
+            return obj
+        return {**obj, "version": ""}
+
+    texts = []
+    for commit in (old_sha, new_sha):
+        try:
+            obj = without_version(_load_json_no_dupes(_read_git_blob(repo_dir, commit, entry.path), entry.path))
+        except (CatalogError, ValueError, RecursionError):
+            return False
+        if isinstance(obj, dict):
+            if "metadata" in obj:
+                obj["metadata"] = without_version(obj["metadata"])
+            if isinstance(obj.get("plugins"), list):
+                obj["plugins"] = [without_version(plugin) for plugin in obj["plugins"]]
+        texts.append(json.dumps(obj))
+    return texts[0] == texts[1]
+
+
 def _check_markdown_frontmatter_change(
     repo_dir: Path,
     old_sha: str,
@@ -1284,6 +1336,7 @@ def _check_markdown_frontmatter_change(
     header_unchanged = (
         require_frontmatter and entry.status == "M" and _has_same_header(repo_dir, old_sha, new_sha, entry.path)
     )
+    same_header = entry.status == "M" and not _changes_header(repo_dir, old_sha, new_sha, entry)
     for label, commit in checks:
         try:
             text = _read_git_blob(repo_dir, commit, entry.path).decode("utf-8")
@@ -1295,6 +1348,7 @@ def _check_markdown_frontmatter_change(
             f"{entry.path} ({label})",
             require_frontmatter=require_frontmatter,
             header_unchanged=header_unchanged,
+            same_header=same_header,
         )
         if issue:
             reasons.append(issue)
@@ -1841,6 +1895,10 @@ def evaluate_diff_entries(
             (unread if is_text else counters).append(entry.path)
             continue
 
+        if not entry_reasons and _only_version_changed(repo_dir, old_sha, new_sha, entry):
+            unread.append(entry.path)
+            continue
+
         is_exec_new = entry.new_mode == "100755"
         if is_exec_new:
             entry_reasons.append(f"executable file mode (100755) touched: {entry.path}")
@@ -1892,6 +1950,8 @@ def evaluate_diff_entries(
             parent_dirs_lower = {p.lower() for p in parts[:-1]}
             if lower_base.endswith(".md"):
                 allowlisted = True
+                if _changes_header(repo_dir, old_sha, new_sha, entry):
+                    entry_reasons.append(f"the header with the settings is new, changed or gone: {entry.path}")
                 entry_reasons.extend(
                     _check_plain_text_blob(
                         repo_dir, old_sha, new_sha, entry, check_shell_injection=True

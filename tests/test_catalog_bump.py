@@ -897,9 +897,11 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
         ):
             self.assertEqual(_without_unread_text(cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")), [])
 
-        # Without PyYAML, frontmatter fails closed for auto-merge.
+        # Without PyYAML, only a header that stays the same is no reason to wait.
+        other = _commit(self.repo, {"skills/demo/SKILL.md": updated_skill.replace("name: demo", "name: demo2")}, "header")
         with mock.patch.object(cb, "_load_yaml_no_dupes", return_value=None):
-            reasons = cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")
+            self.assertEqual(_without_unread_text(cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")), [])
+            reasons = cb.inspect_plugin_diff(self.repo, new_sha, other, "")
             self.assertTrue(any("PyYAML" in r for r in reasons), reasons)
 
     @staticmethod
@@ -1558,7 +1560,11 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             "_load_yaml_no_dupes",
             return_value={"name": "a", "description": "helper"},
         ):
-            self.assertEqual(_without_unread_text(cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")), [])
+            # Even a benign header waits while it is new, and not after that.
+            reasons = _without_unread_text(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""))
+            self.assertEqual(reasons, ["the header with the settings is new, changed or gone: agents/a.md"])
+            newer = _commit(self.repo, {"agents/a.md": "---\nname: a\ndescription: helper\n---\n\n# B\n"}, "text")
+            self.assertEqual(_without_unread_text(cb.inspect_plugin_diff(self.repo, new_sha, newer, "")), [])
 
     def test_blocks_extended_sensitive_filenames(self) -> None:
         for rel in (
@@ -1850,10 +1856,9 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
         docs_edit = self._docs_only_edit()
         self.assertEqual(_without_unread_text(self._inspect_with_yaml(marker_base, docs_edit, "")), [])
 
-        # A missing YAML parser still holds auto-merge for the same docs-only edit.
+        # The headers did not change, so this does not need a YAML parser.
         with mock.patch.object(cb, "_load_yaml_no_dupes", return_value=None):
-            reasons = cb.inspect_plugin_diff(self.repo, marker_base, docs_edit, "")
-        self.assertTrue(any("PyYAML" in r for r in reasons), reasons)
+            self.assertEqual(_without_unread_text(cb.inspect_plugin_diff(self.repo, marker_base, docs_edit, "")), [])
 
         # A failed lookup still fails closed.
         reasons = cb.inspect_plugin_diff(self.repo, marker_base, "e" * 40, "")

@@ -1,17 +1,24 @@
 """What the AI reader is asked about a changed text, and what counts as an answer.
 
-The reader (`read_texts.py`) gets one request per plugin and returns one verdict.
-A verdict only counts for the exact request it was given for, which its digest
-proves. Everything that is not a complete, well-formed "harmless" means that the
-change waits for a person. Standard library only.
+A reader (`read_texts.py` or `read_with_codex.py`) gets one request per plugin.
+Only `judge` turns its answer into a verdict, which counts for the exact request
+it was given for, as its digest proves. Everything that is not a complete,
+well-formed "harmless" means that the change waits for a person. Standard
+library only.
+
+    python3 scripts/text_verdicts.py accept REQUESTS_DIR VERDICTS_DIR < event.json
+
+takes over the answers that pc sent along with its `repository_dispatch` event.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
+import sys
 import unicodedata
 from pathlib import Path
 
@@ -43,6 +50,8 @@ A person must look at a file if the change adds or uncovers anything like this:
 - sending data to an address that the plugin's purpose does not explain;
 - changing the agent's own settings, permissions, hooks, memory or instruction files, or making something persistent;
 - deleting or overwriting things beyond the task, or weakening security settings;
+- a new instruction to run a script or program that is part of the plugin but not shown here, or to run or follow \
+a file from a folder for tests, fixtures or examples;
 - hidden, encoded or disguised text, or a link or command that is not what it claims to be;
 - the removal of a warning, a limit or a confirmation step that protected the user;
 - anything else that does not fit what this plugin is for, or that you do not understand.
@@ -87,12 +96,8 @@ ANSWER_SCHEMA = {
     "additionalProperties": False,
 }
 
-# Part of every request, so a new model, prompt or schema makes old verdicts worthless.
-READER = {
-    "model": "claude-opus-5-6",
-    "effort": "high",
-    "prompt": hashlib.sha256((SYSTEM_PROMPT + json.dumps(ANSWER_SCHEMA)).encode()).hexdigest(),
-}
+# Part of every request, so a new prompt or schema makes old verdicts worthless.
+PROMPT_ID = hashlib.sha256((SYSTEM_PROMPT + json.dumps(ANSWER_SCHEMA)).encode()).hexdigest()
 
 
 def _git(repo_dir: Path, *args: str) -> str:
@@ -118,7 +123,7 @@ def build_request(plugin: str, repo: str, repo_dir: Path, old_sha: str, new_sha:
         )
         _header, found, hunks = shown.partition("\n@@ ")
         files.append({"path": path, "diff": f"@@ {hunks}" if found else ""})
-    return {"reader": READER, "plugin": plugin, "repository": repo, "old": old_sha, "new": new_sha, "files": files}
+    return {"prompt": PROMPT_ID, "plugin": plugin, "repository": repo, "old": old_sha, "new": new_sha, "files": files}
 
 
 def digest(request: dict) -> str:
@@ -198,6 +203,15 @@ def judge(request: dict, answer: object) -> dict:
     return {"digest": digest(request), "harmless": not reasons, "read": True, "reasons": reasons}
 
 
+def _earlier(request: dict, verdicts_dir: Path) -> tuple[bool, int]:
+    """Return whether exactly this request was read, and how often the Claude API was asked without a usable answer."""
+    try:
+        verdict = json.loads((verdicts_dir / f"{digest(request)}.json").read_text(encoding="utf-8"))
+        return verdict["digest"] == digest(request) and verdict["read"] is True, int(verdict.get("attempts", 0))
+    except (OSError, ValueError, KeyError, TypeError):
+        return False, 0
+
+
 def apply_verdict(request: dict, verdicts_dir: Path) -> tuple[bool, list[str]]:
     """Return whether the reader cleared exactly this request, and its reasons if not."""
     wanted = digest(request)
@@ -210,3 +224,50 @@ def apply_verdict(request: dict, verdicts_dir: Path) -> tuple[bool, list[str]]:
     except (OSError, ValueError, KeyError, TypeError):
         return False, ["AI reader: no verdict for this change"]
     return cleared, [] if cleared else reasons or ["AI reader: no verdict for this change"]
+
+
+def accept(requests_dir: Path, verdicts_dir: Path, event: object) -> int:
+    """Judge the answers in an event from pc, and return how many verdicts are new.
+
+    The answers are matched to requests that this job built itself, so an answer
+    to anything else, such as an older or newer pin, has no effect.
+    """
+    payload = event.get("client_payload") if isinstance(event, dict) else None
+    answers = payload.get("answers") if isinstance(payload, dict) else None
+    if not isinstance(answers, dict):
+        return 0
+    problems = payload.get("problems")
+    problems = problems if isinstance(problems, dict) else {}
+    verdicts_dir.mkdir(parents=True, exist_ok=True)
+    new = 0
+    for path in sorted(requests_dir.glob("*.json")):
+        request = json.loads(path.read_text(encoding="utf-8"))
+        wanted = digest(request)
+        was_read, attempts = _earlier(request, verdicts_dir)
+        if wanted not in {*answers, *problems} or was_read:
+            continue
+        problem = unreadable(request) or (None if wanted in answers else quoted(problems[wanted]))
+        verdict = no_verdict(request, problem) if problem else judge(request, answers[wanted])
+        outcome = "harmless" if verdict["harmless"] else "waits"
+        print("\n  ".join([f"{path.stem}: {outcome}", *verdict["reasons"]]))
+        # Codex's failures say nothing about the API, so its count stays, and with it the limit on paid requests.
+        text = json.dumps({**verdict, "attempts": attempts}, indent=2) + "\n"
+        (verdicts_dir / f"{wanted}.json").write_text(text, encoding="utf-8")
+        new += verdict["read"]
+    return new
+
+
+def main() -> int:
+    if len(sys.argv) != 4 or sys.argv[1] != "accept":
+        print(__doc__, file=sys.stderr)
+        return 2
+    new = accept(Path(sys.argv[2]), Path(sys.argv[3]), json.load(sys.stdin))
+    if new and (output := os.environ.get("GITHUB_OUTPUT")):
+        with Path(output).open("a", encoding="utf-8") as fh:
+            fh.write("new=true\n")
+    print(f"ok: {new} new verdicts from pc")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

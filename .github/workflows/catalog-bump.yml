@@ -89,10 +89,16 @@ jobs:
           path: verdicts
           key: text-verdicts-${{ github.run_id }}
           restore-keys: text-verdicts-
-      - name: Read the texts
+      # The hourly timer on pc sends Codex's answers along with its event. They count
+      # only for a request that the job above built itself. The file is data from outside.
+      - name: Take over the answers from pc
+        id: accept
+        if: ${{ github.event_name == 'repository_dispatch' }}
+        run: python3 scripts/text_verdicts.py accept "${RUNNER_TEMP}/texts" verdicts < "${GITHUB_EVENT_PATH}"
+      - name: Read what pc did not read
         id: read
         env:
-          # IDs, not secrets. Without them every changed text waits.
+          # IDs, not secrets. Without them, only the answers from pc count.
           ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
           ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
           ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
@@ -109,7 +115,7 @@ jobs:
           timeout 14m mise exec -- uv run --locked --script scripts/read_texts.py \
             "${RUNNER_TEMP}/texts" verdicts || echo "::warning::The reader did not finish; what it did not read waits."
       - name: Keep the verdicts for the next run
-        if: ${{ steps.read.outputs.new == 'true' }}
+        if: ${{ steps.accept.outputs.new == 'true' || steps.read.outputs.new == 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: verdicts
