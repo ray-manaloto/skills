@@ -79,6 +79,25 @@ class WorktreeTest(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD"), self.git("-C", self.source, "rev-parse", "HEAD"))
         self.assertEqual(worktree.preview()["action"], "current")
 
+    def test_slow_update_gives_git_time_to_release_locks(self):
+        state = worktree.preview()
+        launch = subprocess.Popen
+        with patch("worktree.subprocess.Popen") as start:
+
+            def slow_merge(args, **kwargs):
+                return start.return_value if args[1] == "merge" else launch(args, **kwargs)
+
+            start.side_effect = slow_merge
+            process = start.return_value.__enter__.return_value
+            process.communicate.side_effect = subprocess.TimeoutExpired("git merge", 480)
+            with self.assertRaisesRegex(worktree.Refusal, "Git update interrupted"):
+                worktree.apply(state)
+            self.assertGreater(process.communicate.call_args.kwargs["timeout"], 120)
+            process.terminate.assert_called_once_with()
+            process.wait.assert_called_once_with(timeout=15)
+            process.kill.assert_not_called()
+        self.assertEqual(self.git("rev-parse", "HEAD"), state["head"])
+
     def test_two_local_commits_are_rebased(self):
         self.commit(Path.cwd(), "mine", "one\n")
         self.commit(Path.cwd(), "mine", "two\n")
@@ -191,6 +210,35 @@ class WorktreeTest(unittest.TestCase):
         self.git("-C", self.source, "mv", "base", "moved")
         self.git("-C", self.source, "commit", "-m", "rename")
         self.refused("remove")
+
+    def test_gitlink_changes_are_never_installed_even_when_hidden(self):
+        before = self.git("rev-parse", "HEAD")
+        self.git("-C", self.source, "update-index", "--add", "--cacheinfo", f"160000,{before},vendor")
+        self.git("-C", self.source, "commit", "-m", "track submodule")
+        self.git("config", "diff.ignoreSubmodules", "all")
+        self.refused("submodule")
+        with self.assertRaisesRegex(worktree.Refusal, "remove|submodule"):
+            worktree.check_paths(self.git("-C", self.source, "rev-parse", "HEAD"), before)
+
+    def test_replay_refuses_signing_policy_and_signed_history(self):
+        self.commit(Path.cwd(), "local", "to replay")
+        self.git("config", "commit.gpgSign", "true")
+        self.refused("sign")
+        self.git("config", "commit.gpgSign", "false")
+        # Exercise signature detection with a synthetic commit header and no signing program.
+        raw = self.git("cat-file", "commit", "HEAD").replace("\n\n", "\ngpgsig synthetic\n\n", 1)
+        signed = worktree.git("hash-object", "-t", "commit", "-w", "--stdin", stdin=raw + "\n")
+        self.git("switch", "-c", "wt/another", signed)
+        self.commit(Path.cwd(), "another", "unsigned tip")
+        self.refused("sign")
+
+    def test_checkpoint_escapes_truncated_unicode(self):
+        plan = Path(".planning/test")
+        plan.mkdir(parents=True)
+        data = {"description": "truncated\ud83d"}
+        name = "clear-" + "a" * 32 + ".json"
+        checkpoint.save(plan, name, data)
+        self.assertEqual(json.loads((plan / name).read_bytes()), data)
 
     def test_checkpoint_is_private_and_bound_to_saved_bytes(self):
         plan = Path(".planning/one")
@@ -318,6 +366,18 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(result["answer"], answer)
         with self.assertRaises(worktree.Refusal):
             list(checkpoint.owner_events(path, "wrong"))
+
+    def test_multiple_answers_in_one_message(self):
+        calls = [{"type": "tool_use", "name": "AskUserQuestion", "id": key} for key in ("a", "b")]
+        replies = [{"type": "tool_result", "tool_use_id": key, "content": key + "  \n"} for key in ("a", "b")]
+        rows = [
+            {"type": "assistant", "message": {"content": calls}},
+            {"type": "user", "message": {"content": replies}, "timestamp": "2025-01-01T11:00:00Z"},
+        ]
+        path = Path("old.jsonl")
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        (saved,) = checkpoint.owner_events(path, "old")
+        self.assertEqual(saved["answers"], replies)
 
     def test_owner_time_with_whole_seconds_still_requires_a_zone(self):
         path = Path("old.jsonl")

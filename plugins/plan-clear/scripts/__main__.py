@@ -106,13 +106,20 @@ def owner_events(path, session):
                 )
                 if texts:
                     record["messages"] = texts
-            for block in blocks:
-                if (
-                    block.get("type") == "tool_result"
-                    and block["tool_use_id"] in questions
-                    and not block.get("is_error")
-                ):
-                    record["answer"] = row.get("toolUseResult") or block["content"]
+            answers = [
+                block
+                for block in blocks
+                if block.get("type") == "tool_result"
+                and block["tool_use_id"] in questions
+                and not block.get("is_error")
+            ]
+            if len(answers) == 1:
+                record["answer"] = row.get("toolUseResult") or answers[0]["content"]
+            elif answers:
+                # A row-level result cannot tell the individual replies apart.
+                record["answers"] = answers
+                if "toolUseResult" in row:
+                    record["answer"] = row["toolUseResult"]
             if record:
                 timestamp = row["timestamp"]
                 fmt = "%Y-%m-%dT%H:%M:%S.%f%z" if "." in timestamp else "%Y-%m-%dT%H:%M:%S%z"
@@ -159,7 +166,8 @@ def save(folder, name, facts):
         git("check-ignore", "-q", "--", str(folder / name))
     except Refusal:
         raise Refusal("checkpoint path must be ignored by Git")
-    data = json.dumps(facts, ensure_ascii=False, indent=2).encode() + b"\n"
+    # An engine-truncated description can end with an unpaired UTF-16 surrogate.
+    data = json.dumps(facts, indent=2).encode() + b"\n"
     parent = os.open(".planning", os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         directory = os.open(folder.name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)

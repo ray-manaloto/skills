@@ -3,6 +3,7 @@
 import hashlib
 import os
 import subprocess
+import time
 from pathlib import Path
 
 
@@ -10,14 +11,16 @@ class Refusal(Exception):
     """Only fixed, non-sensitive explanations cross the boundary to the UI."""
 
 
-def run(*args, stdin=None):
+def run(*args, stdin=None, deadline=None):
+    timeout = 30 if deadline is None else deadline - time.monotonic()
+    if timeout < 30:
+        raise Refusal("not enough time left for a worktree update")
     try:
-        result = subprocess.run(
+        with subprocess.Popen(
             args,
-            input=(stdin or "").encode(),
-            capture_output=True,
-            timeout=30,
-            check=False,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             env={
                 **os.environ,
                 "GIT_OPTIONAL_LOCKS": "0",
@@ -25,9 +28,20 @@ def run(*args, stdin=None):
                 "GIT_NO_REPLACE_OBJECTS": "1",
                 "GH_PROMPT_DISABLED": "1",
             },
-        )
-        # Git's NUL-delimited pathnames can contain literal carriage returns.
-        output = result.stdout.decode()
+        ) as result:
+            try:
+                # Git's NUL-delimited pathnames can contain literal carriage returns.
+                output = result.communicate((stdin or "").encode(), timeout=timeout)[0].decode()
+            except subprocess.TimeoutExpired:
+                # Let Git's signal handlers release any locks before resorting to SIGKILL.
+                result.terminate()
+                try:
+                    result.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    result.kill()
+                if deadline is not None:
+                    raise Refusal("Git update interrupted")
+                raise
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
         raise Refusal(f"{args[0]} unavailable, timed out or returned unreadable text")
     if result.returncode:
@@ -137,14 +151,32 @@ def publication(ref):
     return remote, base, targets, known, fingerprint
 
 
+def check_signing(target, head):
+    # Replay replaces commit objects and does not sign their replacements.
+    if git("config", "--bool", "--default", "false", "--get", "commit.gpgSign") == "true":
+        raise Refusal("rebase requires signing, update this branch manually")
+    history = git("rev-list", "--format=raw", f"{target}..{head}")
+    if any(line.startswith(("gpgsig ", "gpgsig-sha256 ")) for line in history.splitlines()):
+        raise Refusal("rebase would discard a commit signature")
+
+
 def check_paths(head, new):
-    if git("diff", "--no-renames", "--name-only", "--diff-filter=DT", "-z", head, new):
-        raise Refusal("update would remove or replace a tracked path")
     # Tree pathspecs are case sensitive even on a case-insensitive worktree.
     if git("diff", "--name-only", "-z", head, new, "--", ":(icase).gitignore", ":(icase).planning"):
         raise Refusal("update changes the plan folder or its ignore rules")
-    for path in git("diff", "--no-renames", "--name-only", "--diff-filter=A", "-z", head, new).split("\0"):
-        if path and (
+    # With renames off, each raw record has exactly one NUL-delimited pathname.
+    diff = git("diff", "--raw", "--no-renames", "--ignore-submodules=none", "-z", head, new)
+    fields = diff.split("\0")
+    if fields.pop():
+        raise Refusal("incomplete Git path list")
+    for index in range(0, len(fields), 2):
+        header, path = fields[index : index + 2]
+        old_mode, new_mode, _, _, change = header[1:].split()
+        if "160000" in (old_mode, new_mode):
+            raise Refusal("update changes a submodule, sync manually")
+        if change in ("D", "T"):
+            raise Refusal("update would remove or replace a tracked path")
+        if change == "A" and (
             os.path.lexists(path)
             or any(p.is_symlink() or (p.exists() and not p.is_dir()) for p in Path(path).parents)
         ):
@@ -177,6 +209,7 @@ def preview():
     action = "current" if not behind else "rebase" if ahead else "fast-forward"
     new = head if not behind else target
     if action == "rebase":
+        check_signing(target, head)
         # Git's in-memory rebase checks *each* commit, including conflicts
         # hidden by a clean merge of the final trees. Never start a sequencer.
         try:
@@ -204,17 +237,28 @@ def preview():
 
 
 def apply(state):
+    # The engine allows ten minutes for this call, including all preflight checks.
+    deadline = time.monotonic() + 480
     ref = "refs/heads/" + state["branch"]
     if publication(ref)[-1] != state["publication"]:
         raise Refusal("remote branches changed since the preview")
     check_paths(state["head"], state["new"])
+    if state["action"] == "rebase":
+        check_signing(state["target"], state["head"])
     if clean() != (ref, state["head"]):
         raise Refusal("worktree changed during preparation")
     if state["action"] == "fast-forward":
-        git("merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", state["target"])
+        git(
+            "merge",
+            "--ff-only",
+            "--no-autostash",
+            "--no-overwrite-ignore",
+            state["target"],
+            deadline=deadline,
+        )
     elif state["action"] == "rebase":
         # Install the exact conflict-checked replay. --keep refuses local edits,
         # unlike a hard reset. No other branch moves and no stash is needed.
-        git("reset", "--keep", state["new"])
+        git("reset", "--keep", state["new"], deadline=deadline)
     if clean() != (ref, state["new"]):
         raise Refusal("could not verify the updated worktree")

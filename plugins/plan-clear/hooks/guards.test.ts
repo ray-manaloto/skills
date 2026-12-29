@@ -22,7 +22,8 @@ test('active work prevents a clear even when the prompt is quiet', () => {
   const check = (type: string, command: string) =>
     busy(idle, '', [], { ...inventory, background_tasks: [{ ...task, type, command }] })
   expect(check('subagent', '')).toBe('subagent running')
-  for (const command of ['gh pr merge', 'git rebase main', 'mise run pr:finish', 'rollout'])
+  for (const command of ['gh pr merge', 'git rebase main', 'git push', 'git -C repo rebase main',
+    'git -c x=y merge topic', 'mise run pr:finish', 'rollout'])
     expect(check('shell', command)).toBe('background merge, rollout or Git operation')
 })
 

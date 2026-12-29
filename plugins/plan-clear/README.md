@@ -37,28 +37,32 @@ API tested on 2.1.358, Python 3, Git and, for GitHub remotes, authenticated
 ## What gets checked
 
 - The prompt must be idle and empty, without an open question or running
-  subagent. The plugin checks Git operation markers and visible background
-  merges and rollouts. For work outside Claude's task list, put a
+  subagent. The plugin checks Git operation markers and pauses for visible
+  background Git commands, merges and rollouts. For work outside Claude's task list, put a
   `plan-clear.hold` file in the active plan folder for the duration.
 - If an owner message or answer is newer than the plan and progress, the
   plugin asks once for a short append to `progress.md`. It verifies the old
-  contents and a fresh closing marker before proceeding. It never writes
+  contents and a fresh closing marker before proceeding. If Claude needs
+  permission to edit, the plugin waits for your decision. It never writes
   `task_plan.md` or its attestation.
 - The plugin checks all configured remotes for publication. It targets
   `main` on `origin`, falling back to the remote's default branch or the
   sole remote. It fast-forwards a branch with no local commits. For local
   commits, Git replays each one in memory before `reset --keep` installs
   the checked result. Conflicts, dirty or detached worktrees, published
-  history, ambiguous or incomplete history, path removals, ignored-file
-  collisions and updates to plan ignore rules stop the operation. No push,
-  stash or hard reset runs. The plugin checks the worktree, plan, rollout
-  hold and saved facts again when Claude dispatches the clear.
+  history, ambiguous or incomplete history, path removals, submodule changes,
+  ignored-file collisions and updates to plan ignore rules stop the operation.
+  Rebase also stops for signed local commits or enabled `commit.gpgSign`.
+  No push, stash or hard reset runs. If an update is interrupted, inspect
+  `git status` before retrying. The plugin checks the worktree, plan,
+  rollout hold and saved facts again when Claude dispatches the clear.
 - The first finished continuation is checked against the prior background
   task and session cron lists. The plugin reports missing IDs and compares
   cron schedules and prompts. It does not restart missing jobs. If the
   continuation fails, it tries to restore the old conversation when idle and
-  otherwise gives the old ID for `/resume`. A completed Git update stays in
-  place even if a later step stops.
+  otherwise gives the old ID for `/resume`. If Claude answered but recording
+  or checking the result failed, the answer stays visible with a warning.
+  A completed Git update stays in place even if a later step stops.
 
 ## Private records and settings
 
@@ -76,9 +80,14 @@ Automatic clearing is **off by default**. In the plugin's settings,
 a new tracked request or issue, or a request marked done. Use a
 `### Phase 1` heading with `- **Status:** complete`, checkboxes under
 `## Requests`, or issue IDs such as `#123`. `minGrowthTokens` defaults to
-20,000. A first manual run can start immediately. After a clear, even a
-manual repeat needs that much growth from the first successful continuation.
-Ordinary compaction is unchanged.
+20,000. A refused automatic attempt waits for a new milestone. Ordinary
+compaction is unchanged.
+
+A first manual run can start immediately. After a clear, even a manual
+repeat needs the configured growth from the first successful turn in the
+new conversation. If the continuation is interrupted, the next successful
+answer sets that baseline. If you return to the old conversation, growth
+there counts from its size just before the clear.
 
 In a short trial in Claude Code 2.1.358 with the existing plugins and
 hooks, three manual clears in auto permission mode reduced context from

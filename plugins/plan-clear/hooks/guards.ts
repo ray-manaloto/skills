@@ -15,7 +15,7 @@ export function busy(state: SessionState | undefined, draft: string, agents: Age
   if (!inventory) return 'wait for a finished turn and its task and cron list'
   for (const task of inventory.background_tasks) {
     if (task.type === 'subagent' || task.type === 'local_agent') return 'subagent running'
-    if (/\b(?:rollout|deploy(?:ment)?|sync:all|pr:(?:finish|land)|gh\s+pr\s+merge|git\s+(?:merge|rebase|pull|cherry-pick|revert))\b/i
+    if (/\b(?:rollout|deploy(?:ment)?|sync:all|pr:(?:finish|land)|gh\s+pr\s+merge|git(?=\s))\b/i
       .test([task.type, task.command, task.description].join(' '))) return 'background merge, rollout or Git operation'
   }
 }

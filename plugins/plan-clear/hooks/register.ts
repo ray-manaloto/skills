@@ -15,7 +15,7 @@ type Cycle = {
   root: string
   dry: boolean
   triggered: boolean
-  phase: 'checking' | 'updating' | 'queued' | 'clearing' | 'starting' | 'continuing' | 'comparing'
+  phase: 'checking' | 'updating' | 'queued' | 'clearing' | 'starting' | 'continuing' | 'comparing' | 'recovering'
   changed?: string
   receipt?: Receipt
   before?: Inventory
@@ -28,7 +28,7 @@ class Stop extends Error {}
 
 async function helper<T>($: EngineInterface, root: string, data: object): Promise<T> {
   const proc = await $.process.run(['python3', '-IB', $.plugin.root + '/scripts'], {
-    cwd: root, stdin: JSON.stringify(data), timeoutMs: 120_000,
+    cwd: root, stdin: JSON.stringify(data), timeoutMs: 'mode' in data && data.mode === 'apply' ? 600_000 : 120_000,
   })
   if (proc.exitCode !== 0 || proc.isStdoutTruncated) throw new Stop('checkpoint helper failed')
   const reply = JSON.parse(proc.stdout)
@@ -63,6 +63,14 @@ function finish($: EngineInterface, c: Cycle, why: string, alert = false) {
   cycle = undefined
   last = why
   report($, why, alert)
+}
+
+function abandon($: EngineInterface, c: Cycle, why: string) {
+  c.changed = why
+  // A queued /clear still needs its session.load guard to veto the swap.
+  if (c.phase === 'queued') return
+  if (c.fresh) finish($, c, why + ', tasks and crons unverified, previous conversation: /resume ' + c.old, true)
+  else finish($, c, why)
 }
 
 function unchanged(c: Cycle) {
@@ -121,7 +129,10 @@ async function prepare($: EngineInterface, c: Cycle) {
   c.before = inventory
   c.tokens = tokens
   report($, 'saved ' + receipt.name + ', ' + summary)
-  await helper($, c.root, { mode: 'apply', receipt })
+  try { await helper($, c.root, { mode: 'apply', receipt }) }
+  catch (err) {
+    throw new Stop(describe(err) + ', check git status before retrying')
+  }
   await quiet($, c)
   c.phase = 'queued'
   // A clear ends the old timer. Only the matching SessionStart may seed.
@@ -152,6 +163,7 @@ async function recover($: EngineInterface, c: Cycle, why: string) {
   try {
     if (!c.changed && await $.session.id() === c.fresh && (await $.session.info()).state?.status === 'idle'
       && (await $.prompt.read()).text === '' && !c.changed) {
+      c.phase = 'recovering'
       const loaded = await $.session.load({ id: c.old })
       if (loaded.id === c.old) return finish($, c, why + ', restored the original conversation', true)
     }
@@ -174,20 +186,25 @@ async function seed($: EngineInterface, c: Cycle) {
 }
 
 async function compare($: EngineInterface, c: Cycle, reason: string) {
+  if (cycle !== c) return
   const after = stop?.id === c.fresh ? stop?.inventory : undefined
   const lost = after && c.before ? missing(c.before, after) : ['inventory unavailable']
   const notice = !after ? ', task and cron inventory unavailable'
     : lost.length ? ', missing ' + lost.join(', ') : ', tasks and crons accounted for'
   try {
+    if (await $.session.id() !== c.fresh) throw new Stop('session changed')
     const tokens = (await $.session.usage()).context.tokens ?? 0
+    if (reason === 'answer' && c.fresh && tokens > 0) await $.store.set(key(c.fresh), tokens)
     const result = { session: c.fresh, reason, tokens, ...after, missing: lost }
     await helper($, c.root, { mode: 'result', plan: c.receipt?.state.plan, name: c.receipt?.name, result })
     if (reason !== 'answer') throw new Stop('first turn ' + reason)
     if (!after || !c.fresh) throw new Stop('could not verify first turn')
     if (tokens < 1) throw new Stop('first turn context measurement unavailable')
-    await $.store.set(key(c.fresh), tokens)
     finish($, c, c.receipt?.git.action + ', ' + c.tokens + ' → ' + tokens + ' tokens' + notice, !!lost.length)
-  } catch (err) { await recover($, c, describe(err) + notice) }
+  } catch (err) {
+    if (reason === 'answer') finish($, c, describe(err) + notice + ', previous conversation: /resume ' + c.old, true)
+    else await recover($, c, describe(err) + notice)
+  }
 }
 
 async function checkpoint($: EngineInterface, trigger: boolean) {
@@ -222,8 +239,12 @@ export const register: Register = (on, options) => {
     const args = e.args.trim()
     if (args === 'status') return { text: 'plan-clear: ' + (cycle?.phase ?? last) }
     if (args === 'cancel') {
-      if (cycle) cycle.changed = 'cancelled'
-      return { text: cycle ? 'Cancelling pending clear.' : 'No pending clear.' }
+      const c = cycle
+      if (!c) return { text: 'No pending clear.' }
+      // The user can leave a turn without a turn.complete event.
+      if (c.phase === 'updating' || c.phase === 'continuing') abandon($, c, 'cancelled')
+      else c.changed = 'cancelled'
+      return { text: 'Cancelling pending clear.' }
     }
     if (args && args !== 'dry-run') return { text: 'Usage: /plan-clear [dry-run|status|cancel]' }
     return { text: 'plan-clear: ' + await start($, args === 'dry-run') }
@@ -255,6 +276,9 @@ export const register: Register = (on, options) => {
   on('session.state', ($, e, next) => {
     const c = cycle
     if (c && e.status === 'waiting' && !c.fresh) {
+      // Let the user decide. Only a finished turn with the requested
+      // append and a fresh idle check can proceed.
+      if (c.phase === 'updating' && e.waitingFor === 'permission prompt') return next(e)
       c.changed = e.waitingFor ?? 'question open'
       if (c.phase === 'updating') finish($, c, c.changed)
       else report($, c.changed)
@@ -280,7 +304,11 @@ export const register: Register = (on, options) => {
       }
       catch (err) { finish($, c, describe(err)); return { skip: describe(err) } }
     }
-    return next(e)
+    const expected = c?.fresh ?? c?.old
+    const external = c && c.phase !== 'clearing' && c.phase !== 'recovering'
+    const loaded = await next(e)
+    if (c && external && loaded.id && loaded.id !== expected) abandon($, c, 'session changed')
+    return loaded
   }).catch(($, e, next) => next.called ? next(e) : { skip: 'plan-clear: swap guard failed' })
 
   on('classic.SessionStart', async ($, e, next) => {
@@ -313,7 +341,16 @@ export const register: Register = (on, options) => {
       if (e.reason !== 'answer') finish($, c, 'plan update ' + e.reason)
       else { c.phase = 'checking'; schedule($, c) }
     } else if (!c && e.reason === 'answer') {
-      if (automatic) $.clock.after(100, () => checkpoint($, true))
+      // An interrupted seed may leave the user in the new conversation.
+      // The next successful turn establishes growth, never another clear.
+      try {
+        const waiting = await $.store.get(key(id)) === 'waiting'
+        if (waiting) {
+          const tokens = (await $.session.usage()).context.tokens ?? 0
+          if (tokens > 0) await $.store.set(key(id), tokens)
+        }
+        if (automatic) $.clock.after(100, () => checkpoint($, !waiting))
+      } catch (err) { report($, describe(err), true) }
     }
     return result
   })
