@@ -90,13 +90,16 @@ Per-plugin tracking modes live in [`catalog-sources.toml`](catalog-sources.toml)
 (`track = "tag"` or `track = "branch"`), separate from `sources.toml`.
 [`catalog-bump.yml`](.github/workflows/catalog-bump.yml) runs hourly using
 [`scripts/catalog_bump.py`](scripts/catalog_bump.py) (with a fail-closed diff
-guard and anti-downgrade check). Only files in `.github/traffic/` pass the guard
-unread, as long as they gain no new word. Everything else that changes in a
-plugin is read by an [AI reader](#the-ai-reader): texts, hooks, scripts, MCP
-servers and manifests. Plugins that it finds harmless share the pull request on
+guard and anti-downgrade check). The guard also stops every changed text,
+because it cannot judge what a text tells an agent to do. Only files in
+`.github/traffic/` pass, as long as they gain no new word. A setting in a
+skill's header that the guard doesn't know stops a bump only if the header is
+new or changed; tools lists, hooks and MCP servers there always do. If a bump
+changes nothing but plain text and version numbers, an
+[AI reader](#the-ai-reader) can lift that. Bumps that pass the guard share the pull request on
 `catalog/auto`, which merges by itself. Every other plugin gets its own pull
-request on `catalog/review-<plugin>` with the label `ready-for-agent` and waits,
-without holding back the others. Merging that pull request lets it in. The job moves such
+request on `catalog/review-<plugin>` with the label `ready-for-agent`
+and waits for a yes, which is the merge of that pull request. The job moves such
 a pull request on to newer upstream commits. To let in exactly what was read,
 run `python3 scripts/catalog_bump.py pin <plugin> <old-sha> <new-sha>` and ship
 the changed pin; it refuses if `<old-sha>` is not the current pin. A plugin that is one folder of a larger repository gets no
@@ -109,55 +112,35 @@ job fails and says which branch to delete.
 
 ### The AI reader
 
-An AI reads every changed file of a plugin and says whether the update may be
-installed without a person reading it. If anything but plain prose or a version
-number changed, it also reads all files of the plugin as they will be installed,
-because a hook, a script or a manifest can start files that did not change
-themselves. Which ones is not worked out: a wrong guess would hide a file. The
-reader sees each file in full. A very long one comes in sections that overlap.
-The prompt, the answer's schema and the checks are in
-[`scripts/text_verdicts.py`](scripts/text_verdicts.py).
+An AI decides whether a changed text may be installed without a person reading
+it. The prompt, the answer's schema and the checks are in
+[`scripts/text_verdicts.py`](scripts/text_verdicts.py). There are two readers,
+and one clean verdict is enough:
 
-- **Harmless:** the update merges by itself. Odd points are quoted in the pull request.
-- **Harmful:** the pull request quotes why and waits for the owner.
-- **No clear answer:** the pull request says why and waits for the lead. That covers
-  an error, a timeout, no allowance, an incomplete answer, and anything that cannot
-  be shown: binary files, new or changed links, submodules,
-  files that a link reaches through another link, invisible characters in a new
-  line, a new line of over 150,000 characters, a change that needs more than 40
-  requests, or a plugin with more than 24 million characters. Pictures, and
-  sounds and fonts that did not change, are only named to the reader. They must
-  start like one, must not be a text and must not be executable.
-- **Starts a test, an example or a document:** an update that makes the plugin
-  start or load a file from such a folder always waits for a person, because what
-  is there may show an attack on purpose. The job finds the plain ways itself (a
-  manifest, hook, server setting, header or a command in a script). For all other
-  ways it depends on the reader, who is told to give no clear answer then.
+- [`scripts/read_with_codex.py`](scripts/read_with_codex.py) runs on pc and asks
+  Codex. The hourly timer of dotfiles-v2 sends the answers along with its event.
+  The workflow builds the same requests itself, so an answer to anything else
+  has no effect.
+- [`scripts/read_texts.py`](scripts/read_texts.py) asks Claude about what is left,
+  in a job of its own that has no tools for the model, no write access and no
+  stored key.
 
-Longer updates are split between their files, and every part must be cleared. A
-verdict on a change counts only for the exact same plugin, commits and files. A
-verdict on a group of installed files counts until one of them changes, so only
-the first reading of a large plugin is long. The workflow on `main` keeps the
-verdicts, and an answer from pc counts only once that job has judged it. If they
-are lost, or the rule for what is harmful changes, everything is read again. What
-a plugin says about itself is data for the reader.
+What they may clear:
 
-Two readers can answer, and the job judges both the same way:
+- Only bumps that change nothing but plain text and version numbers. Hooks,
+  scripts, headers, other changes to a manifest and the like always wait for a
+  person.
+- A verdict counts only for the exact same plugin, commits and text.
+- Anything but a complete "harmless" means that the bump waits: an error, a
+  timeout, no credit, invisible characters, or texts over 300,000 characters.
+- What it objects to is quoted in the pull request.
 
-- [`scripts/read_with_codex.py`](scripts/read_with_codex.py) runs Codex on pc, on
-  the subscription and without a usable tool. In one hour it reads at most one
-  large plugin for the first time. The hourly timer of dotfiles-v2 sends
-  the answers in the `client_payload` of its `hourly-catalog-bump` event. Only
-  events from `ray-manaloto-agents[bot]` count.
-- [`scripts/read_texts.py`](scripts/read_texts.py) asks the Claude API in a job of
-  its own, without tools for the model, write access or a stored key. It signs in
-  with Workload Identity Federation and needs four repository variables with IDs
-  from the Claude Console: `ANTHROPIC_FEDERATION_RULE_ID`,
-  `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID` and
-  `ANTHROPIC_WORKSPACE_ID`. The federation rule must accept this repository's
-  `refs/heads/main` only. Without the variables, only the answers from pc count.
-
-No reader catches everything, so this lowers the risk of an update but does not
+`read_texts.py` signs in with Workload Identity Federation and needs four repository
+variables with IDs from the Claude Console: `ANTHROPIC_FEDERATION_RULE_ID`,
+`ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID` and
+`ANTHROPIC_WORKSPACE_ID`. The federation rule must accept this repository's
+`refs/heads/main` only. Without the variables, only the answers from pc count. No reader
+catches everything, so this lowers the risk of an unread text but does not
 remove it.
 
 ### The live package

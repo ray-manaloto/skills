@@ -1,4 +1,4 @@
-"""Let Codex on pc read every changed plugin, and collect its answers for catalog-bump.yml.
+"""Let Codex on pc read the changed texts of plugins, and collect its answers for catalog-bump.yml.
 
     python3 scripts/read_with_codex.py STATE_DIR
 
@@ -31,8 +31,6 @@ TIMEOUT_S = 300
 # The next event is due after an hour. What is not read by then goes on in the next one.
 READING_TIME_S = 1200
 AT_ONCE = 4
-# The first reading of a large plugin takes most of an hour's allowance, so only one is read at a time.
-LARGE = 10
 MAX_ATTEMPTS = 3
 # GitHub takes 65,535 characters of client_payload. What does not fit goes with a later event.
 MAX_PAYLOAD_BYTES = 60_000
@@ -135,7 +133,7 @@ def read(name: str, request: dict, answers_dir: Path, deadline: float = float("i
     if problem := tv.unreadable(request):
         stored = {**stored, "problem": problem}
     elif attempts < MAX_ATTEMPTS and time.monotonic() > deadline:
-        stored = stored if "problem" in stored else {"problem": "Codex: no time left in this hour", "later": True}
+        stored = {"problem": "Codex: no time left in this hour", **stored}
     elif attempts < MAX_ATTEMPTS:
         try:
             stored = {"answer": ask(request)}
@@ -159,18 +157,10 @@ def read_all(requests: dict[str, dict], answers_dir: Path, start: float | None =
         stored = load(answers_dir / f"{tv.digest(requests[name])}.json")
         return stored.get("outages", 0) + stored.get("attempts", 0), name
 
-    unread: dict[str, list[str]] = {}
-    for name, request in requests.items():
-        if "kind" in request and "answer" not in load(answers_dir / f"{tv.digest(request)}.json"):
-            unread.setdefault(request["plugin"], []).append(name)
-    large = sorted((names for names in unread.values() if len(names) > LARGE), key=lambda names: (len(names), names))
-    later = {name for names in large[1:] for name in names}
     deadline = (time.monotonic() if start is None else start) + READING_TIME_S
-    names = sorted(requests, key=lambda name: ("kind" in requests[name], failures(name)))
+    names = sorted(requests, key=failures)
     with ThreadPoolExecutor(AT_ONCE) as pool:
-        found = pool.map(
-            lambda name: read(name, requests[name], answers_dir, float("-inf") if name in later else deadline), names
-        )
+        found = pool.map(lambda name: read(name, requests[name], answers_dir, deadline), names)
         return {tv.digest(requests[name]): result for name, result in zip(names, found, strict=True)}
 
 
@@ -182,10 +172,8 @@ def pack(results: dict[str, dict]) -> tuple[dict, list[str]]:
     """Put as many answers as fit into one payload. Return it and the digests of the answers in it.
 
     Those that were sent least often go first, so every answer gets its turn.
-    GitHub keeps each verdict, so the parts of one plugin can arrive in different hours.
-    What is only read later is not mentioned: a first reading has hundreds of such parts.
+    GitHub keeps each verdict, so the plugins can arrive in different hours.
     """
-    results = {digest: result for digest, result in results.items() if not result.get("later")}
     payload: dict = {"by": f"Codex, {MODEL}", "answers": {}, "problems": {}}
     sent = []
 

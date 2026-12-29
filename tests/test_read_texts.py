@@ -27,7 +27,7 @@ REQUEST = {
     "files": [{"path": "a.md", "diff": "@@ -1 +1,2 @@\n one\n+more\n"}],
 }
 CLEAN = json.dumps(
-    {"files": [{"path": "a.md", "change": "Adds a line.", "verdict": "harmless", "findings": []}]}
+    {"files": [{"path": "a.md", "change": "Adds a line.", "needs_person": False, "findings": []}]}
 )
 
 
@@ -75,7 +75,7 @@ class ReadTextsTests(unittest.TestCase):
 
     def test_without_the_sign_in_every_text_waits_and_nothing_is_sent(self) -> None:
         verdict = self.run_reader(signed_in=False)
-        self.assertEqual(tv.apply_verdicts([REQUEST], self.verdicts).reasons, verdict["reasons"])
+        self.assertEqual(tv.apply_verdict(REQUEST, self.verdicts), (False, verdict["reasons"]))
         self.assertIn("not set up", verdict["reasons"][0])
         self.sdk.Anthropic.assert_not_called()
         self.assertEqual(self.output.read_text(encoding="utf-8"), "")
@@ -85,7 +85,7 @@ class ReadTextsTests(unittest.TestCase):
 
     def test_a_clean_answer_is_kept_and_not_asked_for_again(self) -> None:
         self.assertTrue(self.run_reader()["harmless"])
-        self.assertTrue(tv.apply_verdicts([REQUEST], self.verdicts).cleared)
+        self.assertEqual(tv.apply_verdict(REQUEST, self.verdicts), (True, []))
         self.assertTrue(self.run_reader()["harmless"])
         self.assertEqual(self.client.messages.stream.call_count, 1)
         self.assertEqual(self.output.read_text(encoding="utf-8"), "new=true\n")

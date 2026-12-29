@@ -17,10 +17,8 @@ printed or logged.
 from __future__ import annotations
 
 import argparse
-import contextlib
 import datetime
 import fnmatch
-import functools
 import itertools
 import json
 import os
@@ -179,57 +177,20 @@ COUNTER_WORD_RE = re.compile(r"[^0-9\s!-/:-@\[-`{-~]+")
 UNREAD_TEXT_REASON = "text that an agent can load changed and nobody has read it"
 
 
-class ReaderMayLift(str):
-    """A reason that the AI reader may lift, because it is shown everything behind it.
+class UnreadText(str):
+    """The one reason that the AI reader may lift.
 
     The type decides, never the words: upstream chooses the file names in them.
-    Every other reason means that something could not be shown or checked.
     """
 
+    path: str
 
-class UnreadText(ReaderMayLift):
-    """Nothing but changed text. The reader's request needs no note about it."""
+    @classmethod
+    def of(cls, path: str) -> UnreadText:
+        reason = cls(f"{UNREAD_TEXT_REASON}: {path}")
+        reason.path = path
+        return reason
 
-
-class HeaderRemark(ReaderMayLift):
-    """What the check of a text's header found. It depends on whether this machine has PyYAML.
-
-    So nothing that a reader's request contains may depend on it: pc and GitHub must build the same requests.
-    """
-
-
-class RootReference(str):
-    """A hook or manifest names the root of the repository, so it can use every file in it."""
-
-
-# What is in such a folder can show an attack in order to detect or explain it.
-INERT_FOLDER = r"(?:__tests__|tests?|test[-_]?data|specs?|fixtures?|examples?|samples?|docs?|documentation)"
-INERT_FOLDER_RE = re.compile(INERT_FOLDER, re.IGNORECASE)
-IN_INERT_FOLDER = rf"(?:(?<![\w.-]){INERT_FOLDER}[/\\]|[/\\]{INERT_FOLDER}(?![\w.-])|[\"'`]{INERT_FOLDER}[\"'`](?!\s*:))"
-IN_INERT_FOLDER_RE = re.compile(IN_INERT_FOLDER, re.IGNORECASE)
-# A line of a script that starts or loads something from such a folder.
-STARTS_FROM_INERT_FOLDER_RE = re.compile(
-    r"(?:(?:^|[\s;&|(\"'`=])(?:ba|z|da|k)?sh"
-    r"|\b(?:source|exec\w*|eval|python[\d.]*|node|deno|bun|tsx|ruby|perl|php|npx|uvx|uv run|sudo|env|nohup|xargs)"
-    r"|\b(?:import\w*|from|require\w*|runpy|run_path|subprocess|popen|system|spawn\w*|fork|dlopen|cdll)"
-    r"|(?:^|[;&|({]|\bthen|\bdo)\s*\.)"
-    rf"(?![\w-])[^#\n]{{0,120}}?{IN_INERT_FOLDER}"
-    rf"|^\s*[\"']?(?:[$.~/][^\s\"']*)?(?<![\w-]){INERT_FOLDER}/[^\s\"']+[\"']?(?:\s*$|\s+[-\"'$&|>])"
-    rf"|(?:\b(?:from|import|cd|pushd)|-m)\s+{INERT_FOLDER}(?![\w-])",
-    re.IGNORECASE,
-)
-COMMENT_START_RE = re.compile(r"\s*(?:#(?!!)|//|/\*|\*(?:[\s/]|$)|--\s|<!--)")
-# These fields of a header or a manifest only tell something. Nothing is started or loaded from them.
-TOLD_NOT_LOADED = frozenset(
-    {"name", "description", "when_to_use", "argument-hint", "homepage", "repository", "keywords", "tags", "category"}
-)
-WEB_ADDRESS_RE = re.compile(r"https?://[^\s;&|\"'`$()<>]+")
-
-EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # Git knows this one without having it
-PROSE_EXTENSIONS = (".md", ".mdx", ".txt", ".rst")
-COMPONENT_DIRS = frozenset({"commands", "agents", "output-styles"})
-VERSIONED_MANIFESTS = frozenset({"plugin.json", "marketplace.json", "gemini-extension.json", "package.json"})
-VERSION_NUMBER_RE = re.compile(r"v?\d[\w.+-]{0,60}")
 
 REPOSITORY_ONLY_ROOTS = frozenset(d.split("/")[0] for d in REPOSITORY_ONLY_FILES)
 REPOSITORY_ONLY_ROOT_RE = re.compile(
@@ -247,6 +208,8 @@ ALLOWED_DIFF_STATES = frozenset(
 )
 SPECIAL_GIT_MODES = frozenset({"120000", "160000"})
 SKILL_HEADER_RE = re.compile(rb"\A---[ \t]*\r?\n.*?^---[ \t]*(?:\r?\n|\Z)", re.DOTALL | re.MULTILINE)
+VERSIONED_MANIFESTS = frozenset({"plugin.json", "marketplace.json", "gemini-extension.json", "package.json"})
+VERSION_NUMBER_RE = re.compile(r"v?\d[\w.+-]{0,60}")
 FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z_][\w-]*):(?:\s*(.*))?$")
 FORBIDDEN_FRONTMATTER_KEY_RE = re.compile(
     r"^[ \t]*(hooks|mcpservers|mcp_servers|mcp-servers|permissionmode)[ \t]*:",
@@ -303,7 +266,7 @@ class BumpOutcome:
     status: str  # "unchanged", "bumped", "ahead-of-tag", "ahead-of-branch", "broken-subpath"
     blocked_reasons: tuple[str, ...] = ()
     error: str | None = None
-    reading: text_verdicts.Reading | None = None
+    cleared_by_reader: bool = False
 
 
 def git(
@@ -948,7 +911,6 @@ def _load_yaml_no_dupes(text: str, path: str) -> object | None:
 
 
 MAX_REASONS_PER_PLUGIN = 50
-MAX_REASON_CHARS = 500
 MAX_SUMMARY_CHARS = 50_000
 
 
@@ -1181,6 +1143,7 @@ def _check_frontmatter(
     *,
     require_frontmatter: bool,
     header_unchanged: bool = False,
+    same_header: bool = False,
 ) -> str | None:
     # Reject bare CR or YAML 1.1 line separators anywhere before splitting so
     # alternate parsers cannot split a line into a hidden frontmatter block.
@@ -1234,6 +1197,8 @@ def _check_frontmatter(
         parsed = _load_yaml_no_dupes(fm_text, path)
     except CatalogError as exc:
         return str(exc)
+    if parsed is None and same_header:
+        return None  # The change is in the text below, which the reader on a machine without PyYAML must see, too.
     if parsed is None:
         return f"{path}: full YAML parser (PyYAML) unavailable; cannot approve for auto-merge"
     if not isinstance(parsed, dict):
@@ -1296,15 +1261,6 @@ def _check_plain_text_blob(
     return reasons
 
 
-def _header(raw: bytes) -> bytes:
-    """Return the header of a text, or all of the text if the header does not end."""
-    text = raw.lstrip(b"\xef\xbb\xbf \t\r\n")
-    if not text.startswith(b"---"):
-        return b""
-    found = SKILL_HEADER_RE.match(text)
-    return found[0] if found else text
-
-
 def _has_same_header(repo_dir: Path, old_sha: str, new_sha: str, path: str) -> bool:
     """Return True if a file starts with the same header at both commits.
 
@@ -1313,6 +1269,53 @@ def _has_same_header(repo_dir: Path, old_sha: str, new_sha: str, path: str) -> b
     """
     old, new = (SKILL_HEADER_RE.match(_read_git_blob(repo_dir, sha, path)) for sha in (old_sha, new_sha))
     return bool(old and new) and old[0] == new[0]
+
+
+def _header(raw: bytes) -> bytes:
+    """Return the header of a text with all that comes before it, or all of the text if the header does not end."""
+    text = raw.lstrip(b"\xef\xbb\xbf \t\r\n")
+    if not text.startswith(b"---"):
+        return b""
+    found = SKILL_HEADER_RE.match(text)
+    return raw[: len(raw) - len(text) + found.end()] if found else raw
+
+
+def _changes_header(repo_dir: Path, old_sha: str, new_sha: str, entry: DiffEntry) -> bool:
+    """Return True if a text gets a new header, another one, or loses its own.
+
+    A header holds settings, not text. Without it, a command can lose a limit such as "only the user may start this".
+    """
+    if entry.status == "D":
+        return False
+    old = b"" if entry.status == "A" else _header(_read_git_blob(repo_dir, old_sha, entry.path))
+    return old != _header(_read_git_blob(repo_dir, new_sha, entry.path))
+
+
+def _only_version_changed(repo_dir: Path, old_sha: str, new_sha: str, entry: DiffEntry) -> bool:
+    """Return True if nothing but plain version numbers changed in a manifest."""
+    if (entry.status, entry.old_mode, entry.new_mode) != ("M", "100644", "100644"):
+        return False
+    if posixpath.basename(entry.path).lower() not in VERSIONED_MANIFESTS:
+        return False
+
+    def without_version(obj: object) -> object:
+        if not isinstance(obj, dict) or not isinstance(obj.get("version"), str) or not VERSION_NUMBER_RE.fullmatch(obj["version"]):
+            return obj
+        return {**obj, "version": ""}
+
+    texts = []
+    for commit in (old_sha, new_sha):
+        try:
+            obj = without_version(_load_json_no_dupes(_read_git_blob(repo_dir, commit, entry.path), entry.path))
+        except (CatalogError, ValueError, RecursionError):
+            return False
+        if isinstance(obj, dict):
+            if "metadata" in obj:
+                obj["metadata"] = without_version(obj["metadata"])
+            if isinstance(obj.get("plugins"), list):
+                obj["plugins"] = [without_version(plugin) for plugin in obj["plugins"]]
+        texts.append(json.dumps(obj))
+    return texts[0] == texts[1]
 
 
 def _check_markdown_frontmatter_change(
@@ -1333,6 +1336,7 @@ def _check_markdown_frontmatter_change(
     header_unchanged = (
         require_frontmatter and entry.status == "M" and _has_same_header(repo_dir, old_sha, new_sha, entry.path)
     )
+    same_header = entry.status == "M" and not _changes_header(repo_dir, old_sha, new_sha, entry)
     for label, commit in checks:
         try:
             text = _read_git_blob(repo_dir, commit, entry.path).decode("utf-8")
@@ -1344,6 +1348,7 @@ def _check_markdown_frontmatter_change(
             f"{entry.path} ({label})",
             require_frontmatter=require_frontmatter,
             header_unchanged=header_unchanged,
+            same_header=same_header,
         )
         if issue:
             reasons.append(issue)
@@ -1369,27 +1374,6 @@ def _parse_ls_tree_z(data: bytes) -> list[tuple[str, str, str]]:
     return items
 
 
-def _same(path: str) -> str:
-    """Fold what macOS disks ignore: case and the way accents are written."""
-    return unicodedata.normalize("NFC", path).lower()
-
-
-@functools.lru_cache(maxsize=4)
-def _spellings(repo_dir: Path, commit: str) -> dict[str, set[str]]:
-    """Return all files and folders of a commit by what macOS disks take for the same name."""
-    found: dict[str, set[str]] = {}
-    for _mode, _obj_type, path in _parse_ls_tree_z(git("ls-tree", "-r", "-z", commit, cwd=repo_dir, text=False).stdout):
-        while path and path not in found.setdefault(_same(path), set()):
-            found[_same(path)].add(path)
-            path = posixpath.dirname(path)
-    return found
-
-
-def _as_spelled(repo_dir: Path, commit: str, path: str) -> set[str]:
-    """Return a path and everything in the commit that a disk which ignores case takes for it."""
-    return {path, *_spellings(repo_dir, commit).get(_same(path), ())}
-
-
 def _is_within_subpath(path: str, subpath: str) -> bool:
     if not subpath:
         return True
@@ -1400,10 +1384,8 @@ def _check_path_ancestors(repo_dir: Path, commit: str, path: str, label: str) ->
     if not path:
         return []
     parts = path.split("/")
-    ancestors = {
-        spelled for i in range(1, len(parts) + 1) for spelled in _as_spelled(repo_dir, commit, "/".join(parts[:i]))
-    }
-    proc = git("ls-tree", "-z", commit, "--", *sorted(ancestors), cwd=repo_dir, text=False)
+    ancestors = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
+    proc = git("ls-tree", "-z", commit, "--", *ancestors, cwd=repo_dir, text=False)
     reasons: list[str] = []
     for mode, _obj_type, anc_path in _parse_ls_tree_z(proc.stdout):
         if mode == "120000":
@@ -1504,10 +1486,10 @@ def _collect_symlink_targets_and_check_ancestors(
                 reasons.extend(
                     _check_path_ancestors(repo_dir, commit, resolved, "external symlink target")
                 )
-                for spelled in _as_spelled(repo_dir, commit, resolved) - external_targets:
-                    external_targets.add(spelled)
-                    if spelled not in visited_roots:
-                        pending_roots.append(spelled)
+                if resolved not in external_targets:
+                    external_targets.add(resolved)
+                    if resolved not in visited_roots:
+                        pending_roots.append(resolved)
     return external_targets, reasons
 
 
@@ -1576,7 +1558,7 @@ def _extract_candidate_paths(value: str, base_dirs: list[str]) -> tuple[set[str]
                 reasons.append(f"manifest path reference escapes repository root: {token!r}")
                 continue
             if resolved == ".":
-                reasons.append(RootReference(f"manifest path reference points to repository root: {token!r}"))
+                reasons.append(f"manifest path reference points to repository root: {token!r}")
                 continue
             if resolved.startswith(":("):
                 reasons.append(f"manifest path reference contains git pathspec magic: {token!r}")
@@ -1656,7 +1638,6 @@ def _collect_manifest_referenced_paths(
         found_json: list[str] = []
         for text in raw_values:
             cands, cand_reasons = _extract_candidate_paths(text, base_dirs)
-            cands = {spelled for cand in cands for spelled in _as_spelled(repo_dir, commit, cand)}
             for cand in cands:
                 reasons.extend(
                     _check_path_ancestors(repo_dir, commit, cand, "manifest-referenced path")
@@ -1836,10 +1817,9 @@ def _is_inert_repository_file(repo_dir: Path, old_sha: str, new_sha: str, entry:
         return False
     if entry.status == "D":
         return True
-    raw = _read_git_blob(repo_dir, new_sha, entry.path)
-    text = raw.decode("utf-8")
-    return bool(CHANGESET_FRONTMATTER_RE.match(text)) or not (
-        _header(raw) or _check_frontmatter(text, entry.path, require_frontmatter=False)
+    text = _read_git_blob(repo_dir, new_sha, entry.path).decode("utf-8")
+    return bool(CHANGESET_FRONTMATTER_RE.match(text)) or not _check_frontmatter(
+        text, entry.path, require_frontmatter=False
     )
 
 
@@ -1859,7 +1839,6 @@ def evaluate_diff_entries(
     Allow-listed text blocks too, because a skill can point to any of it. These
     reasons come last, so that a shortened list still shows the others.
     """
-    hidden: list[str] = []
     reasons: list[str] = []
     unread: list[str] = []
     counters: list[str] = []
@@ -1870,18 +1849,19 @@ def evaluate_diff_entries(
         entry_reasons: list[str] = []
         is_special_mode = entry.old_mode in SPECIAL_GIT_MODES or entry.new_mode in SPECIAL_GIT_MODES
         if is_special_mode:
-            # What a symlink or a submodule leads to is not in the diff, so no reader sees it.
-            hidden.append(f"special git mode ({entry.old_mode}->{entry.new_mode}) in {entry.path}")
+            entry_reasons.append(
+                f"special git mode ({entry.old_mode}->{entry.new_mode}) in {entry.path}"
+            )
 
         matched_ext = next(
-            (t for t in sorted(ext_targets) if _is_within_subpath(_same(entry.path), _same(t))),
+            (t for t in sorted(ext_targets) if _is_within_subpath(entry.path, t)),
             None,
         )
         if matched_ext is not None:
             entry_reasons.append(f"external symlink target {matched_ext!r} modified: {entry.path}")
 
         matched_ref = next(
-            (r for r in sorted(ref_paths) if _is_within_subpath(_same(entry.path), _same(r))),
+            (r for r in sorted(ref_paths) if _is_within_subpath(entry.path, r)),
             None,
         )
         if matched_ref is not None:
@@ -1894,7 +1874,7 @@ def evaluate_diff_entries(
                 entry_reasons.append(f"plugin subpath replaced by non-directory entry: {entry.path}")
                 in_subpath = False
             elif not rel_path.startswith(prefix):
-                if not entry_reasons and not is_special_mode:
+                if not entry_reasons:
                     continue
                 in_subpath = False
             else:
@@ -1906,7 +1886,6 @@ def evaluate_diff_entries(
 
         if (
             skip_repository_only
-            and not is_special_mode
             and not entry_reasons
             and (entry.status, entry.old_mode, entry.new_mode) in ALLOWED_DIFF_STATES
             and _is_repository_only(rel_path)
@@ -1914,6 +1893,10 @@ def evaluate_diff_entries(
         ):
             is_text = rel_path.lower().endswith(".md") or _gains_words(repo_dir, old_sha, new_sha, entry)
             (unread if is_text else counters).append(entry.path)
+            continue
+
+        if not entry_reasons and _only_version_changed(repo_dir, old_sha, new_sha, entry):
+            unread.append(entry.path)
             continue
 
         is_exec_new = entry.new_mode == "100755"
@@ -1945,15 +1928,13 @@ def evaluate_diff_entries(
 
         if lower_base == "skill.md":
             entry_reasons.extend(
-                HeaderRemark(remark)
-                for remark in _check_markdown_frontmatter_change(
+                _check_markdown_frontmatter_change(
                     repo_dir, old_sha, new_sha, entry, require_frontmatter=True
                 )
             )
         elif lower_base.endswith(".md"):
             entry_reasons.extend(
-                HeaderRemark(remark)
-                for remark in _check_markdown_frontmatter_change(
+                _check_markdown_frontmatter_change(
                     repo_dir, old_sha, new_sha, entry, require_frontmatter=False
                 )
             )
@@ -1969,6 +1950,8 @@ def evaluate_diff_entries(
             parent_dirs_lower = {p.lower() for p in parts[:-1]}
             if lower_base.endswith(".md"):
                 allowlisted = True
+                if _changes_header(repo_dir, old_sha, new_sha, entry):
+                    entry_reasons.append(f"the header with the settings is new, changed or gone: {entry.path}")
                 entry_reasons.extend(
                     _check_plain_text_blob(
                         repo_dir, old_sha, new_sha, entry, check_shell_injection=True
@@ -2010,7 +1993,7 @@ def evaluate_diff_entries(
                     entry_reasons.append(
                         f"manifest file changed (outside docs/skill text allowlist): {entry.path}"
                     )
-            elif all(isinstance(r, HeaderRemark) for r in entry_reasons) and not is_special_mode:
+            elif not entry_reasons:
                 entry_reasons.append(
                     f"file outside docs/skill text auto-merge allowlist: {entry.path}"
                 )
@@ -2019,16 +2002,8 @@ def evaluate_diff_entries(
     if unread:
         # A changed text can point to a counter file, so whoever reads the text needs to see that too.
         unread.extend(counters)
-    linked: list[str] = []
-    if unread or reasons:
-        ordinary = [e.path for e in entries if not {e.old_mode, e.new_mode} & SPECIAL_GIT_MODES and e.status != "D"]
-        linked = _names_through_symlinks(repo_dir, new_sha, ordinary)
-    return [
-        *hidden,
-        *linked,
-        *(reason if isinstance(reason, ReaderMayLift) else ReaderMayLift(reason) for reason in reasons),
-        *(UnreadText(f"{UNREAD_TEXT_REASON}: {path}") for path in unread),
-    ]
+        reasons.extend(_renamed_by_symlink(repo_dir, new_sha, unread))
+    return [*reasons, *(UnreadText.of(path) for path in unread)]
 
 
 def _gains_words(repo_dir: Path, old_sha: str, new_sha: str, entry: DiffEntry) -> bool:
@@ -2043,233 +2018,33 @@ def _gains_words(repo_dir: Path, old_sha: str, new_sha: str, entry: DiffEntry) -
     return not set(COUNTER_WORD_RE.findall(new)) <= set(COUNTER_WORD_RE.findall(old))
 
 
-def _names_through_symlinks(repo_dir: Path, commit: str, paths: list[str]) -> list[str]:
+def _renamed_by_symlink(repo_dir: Path, commit: str, paths: list[str]) -> list[str]:
     """Return reasons for changed files that a symlink can turn into a script, a hook or a skill.
 
-    The checks go by a file's own name, so the reader is told every other one.
+    The checks go by a file's own name. A link is harmless only from Markdown to
+    Markdown, which always gets the checks for tools, hooks and shell syntax.
     """
+
+    def same(path: str) -> str:  # macOS disks ignore case and the way accents are written
+        return unicodedata.normalize("NFC", path).lower()
 
     links = []
     for mode, _obj_type, link in _parse_ls_tree_z(git("ls-tree", "-r", "-z", commit, cwd=repo_dir, text=False).stdout):
         if mode == "120000":
             target = _read_git_blob(repo_dir, commit, link).decode("utf-8", "surrogateescape")
             resolved = posixpath.normpath(posixpath.join(posixpath.dirname(link), target))
-            links.append((_same(link), "" if resolved == "." else _same(resolved)))
+            links.append((same(link), "" if resolved == "." else same(resolved)))
     if any(_is_within_subpath(target, link) for _link, target in links for link, _target in links):
-        # Where a chain of links ends is not worked out, so no reader can be told.
+        # Where a chain of links ends is not worked out.
         return [f"a symlink leads to another one, so how this file is loaded was not checked: {path}" for path in paths]
-    reasons: list[str] = []
+    reasons = []
     for path in paths:
         for link, target in links:
-            if not _is_within_subpath(_same(path), target):
+            if not _is_within_subpath(same(path), target):
                 continue
-            shown = posixpath.join(link, _same(path)[len(target) :].lstrip("/")).rstrip("/")
-            reasons.append(ReaderMayLift(f"a symlink leads to a changed file, so {path} is also loaded as {shown}"))
-    return reasons
-
-
-@dataclass(frozen=True)
-class PluginDiff:
-    """Everything that changed in what a plugin installs or uses."""
-
-    entries: list[DiffEntry]
-    external_targets: set[str]
-    manifest_ref_paths: set[str]
-    unchecked: list[str]
-    plugin_files: list[str]  # all that the plugin has after the change
-
-
-def read_plugin_diff(repo_dir: Path, old_sha: str, new_sha: str, subpath: str) -> PluginDiff:
-    """Diff old_sha..new_sha (scoped to subpath + external symlink/manifest targets)."""
-    external_targets: set[str] = set()
-    manifest_ref_paths: set[str] = set()
-    pre_reasons: list[str] = []
-    subpath_err = verify_subpath_exists(repo_dir, new_sha, subpath)
-    if subpath_err is not None:
-        pre_reasons.append(subpath_err)
-    files: dict[str, list[str]] = {}
-    for commit in (old_sha, new_sha):
-        ext, ext_reasons = _collect_symlink_targets_and_check_ancestors(repo_dir, commit, subpath)
-        external_targets.update(ext)
-        pre_reasons.extend(ext_reasons)
-        refs, ref_reasons = _collect_manifest_referenced_paths(repo_dir, commit, subpath)
-        manifest_ref_paths.update(refs)
-        # In a whole repository the reader sees everything below the root.
-        pre_reasons.extend(
-            ReaderMayLift(reason) if isinstance(reason, RootReference) and not subpath else reason for reason in ref_reasons
-        )
-        listed = git("ls-tree", "-r", "-z", commit, cwd=repo_dir, text=False).stdout
-        files[commit] = [path for _mode, _obj_type, path in _parse_ls_tree_z(listed)]
-
-    scope = [old_sha, new_sha]
-    if subpath:
-        outside = [_same(path) for path in external_targets | manifest_ref_paths]
-        for commit, paths in files.items():
-            files[commit] = [
-                path for path in paths
-                if _is_within_subpath(path, subpath) or any(_is_within_subpath(_same(path), used) for used in outside)
-            ]
-        named = {subpath, *external_targets, *manifest_ref_paths}
-        # Only what those do not cover already. A plugin can have more files than a command line takes.
-        others = {
-            path for paths in files.values() for path in paths
-            if not any(_is_within_subpath(path, covered) for covered in named)
-        }
-        scope.extend(["--", *sorted(named | others)])
-    entries = parse_diff_raw_z(git("diff", "--raw", "--no-renames", "-z", *scope, cwd=repo_dir, text=False).stdout)
-    # The clone has no file contents yet. This fetches those of all changed files at once, not one by one later.
-    git("diff", "--numstat", "--no-renames", *scope, cwd=repo_dir, text=False)
-    return PluginDiff(entries, external_targets, manifest_ref_paths, pre_reasons, files[new_sha])
-
-
-def _only_version_changed(repo_dir: Path, old_sha: str, new_sha: str, entry: DiffEntry) -> bool:
-    """Return True if nothing but plain version numbers changed in a manifest."""
-    if (entry.status, entry.old_mode, entry.new_mode) != ("M", "100644", "100644"):
-        return False
-    if posixpath.basename(entry.path).lower() not in VERSIONED_MANIFESTS:
-        return False
-
-    def without_version(obj: object) -> object:
-        if not isinstance(obj, dict) or not isinstance(obj.get("version"), str) or not VERSION_NUMBER_RE.fullmatch(obj["version"]):
-            return obj
-        return {**obj, "version": ""}
-
-    texts = []
-    for commit in (old_sha, new_sha):
-        try:
-            obj = without_version(_load_json_no_dupes(_read_git_blob(repo_dir, commit, entry.path), entry.path))
-        except (CatalogError, ValueError, RecursionError):
-            return False
-        if isinstance(obj, dict):
-            if "metadata" in obj:
-                obj["metadata"] = without_version(obj["metadata"])
-            if isinstance(obj.get("plugins"), list):
-                obj["plugins"] = [without_version(plugin) for plugin in obj["plugins"]]
-        texts.append(json.dumps(obj))
-    return texts[0] == texts[1]
-
-
-def _evaluate(repo_dir: Path, old_sha: str, new_sha: str, subpath: str, diff: PluginDiff, entries: list[DiffEntry]) -> list[str]:
-    return evaluate_diff_entries(
-        repo_dir,
-        old_sha,
-        new_sha,
-        subpath,
-        entries,
-        external_targets=diff.external_targets,
-        manifest_ref_paths=diff.manifest_ref_paths,
-        skip_repository_only=(
-            not subpath
-            and any(_is_repository_only(e.path) for e in entries)
-            and not _repository_only_dirs_in_use(repo_dir, new_sha)
-        ),
-    )
-
-
-def can_start_old_files(repo_dir: Path, old_sha: str, new_sha: str, subpath: str, diff: PluginDiff) -> bool:
-    """Return whether this change may start or load a file that did not change itself.
-
-    Which one is not worked out, because every wrong guess would hide a file from the reader. Only a change of plain
-    prose cannot, and a new version number.
-    """
-    entries = [entry for entry in diff.entries if not _only_version_changed(repo_dir, old_sha, new_sha, entry)]
-    reasons = _evaluate(repo_dir, old_sha, new_sha, subpath, diff, entries)
-    if not all(isinstance(reason, (UnreadText, HeaderRemark)) for reason in reasons):
-        return True
-    for entry in entries:
-        rel_path = entry.path[len(subpath) :].lstrip("/")
-        name = posixpath.basename(rel_path).lower()
-        if not subpath and _is_repository_only(rel_path):
-            continue  # Checked above: no harness is led there.
-        if not name.endswith(PROSE_EXTENSIONS) and name not in ALLOWED_EXTENSIONLESS_TEXT_FILES:
-            return True
-        # A new skill, command, agent or output style can come with old files that nothing used before.
-        if entry.status == "A" and (name == "skill.md" or COMPONENT_DIRS & set(_same(rel_path).split("/")[:-1])):
-            return True
-        # A header can name hooks, tools and other files.
-        old, new = (
-            b"" if entry.status == gone else _header(_read_git_blob(repo_dir, commit, entry.path))
-            for commit, gone in ((old_sha, "A"), (new_sha, "D"))
-        )
-        if old != new and entry.status != "D":  # Without its header, a text can lose a limit.
-            return True
-    return False
-
-
-def _loads_what_it_names(rel_path: str) -> bool:
-    """Return whether a harness starts or loads what this file names."""
-    *folders, base = _same(rel_path).split("/")
-    return (
-        base in HOOK_AND_CONFIG_REF_FILENAMES | {"plugin.json", "marketplace.json", "gemini-extension.json"}
-        or base.endswith(".mcp.json")
-        or (base.endswith(".json") and "hooks" in folders)
-    )
-
-
-def _loaded_texts(obj: object) -> list[str]:
-    """Return all texts of a JSON file but those that only tell something."""
-    if isinstance(obj, dict):
-        told = {
-            key for key, value in obj.items()
-            if key in TOLD_NOT_LOADED
-            and (isinstance(value, str) or isinstance(value, list) and all(isinstance(item, str) for item in value))
-        }
-        return [text for key, value in obj.items() if key not in told for text in _loaded_texts(value)]
-    if isinstance(obj, list):
-        return [text for value in obj for text in _loaded_texts(value)]
-    return [obj] if isinstance(obj, str) else []
-
-
-def _names_inert_folder(path: str, raw: bytes, is_config: bool) -> list[str]:
-    """Return what in a file starts or loads something from a folder for tests, examples or documentation."""
-    # The search for the word alone is quick, and most lines do not have it.
-    lines = [line for line in raw.decode("utf-8", "replace").splitlines() if INERT_FOLDER_RE.search(line)]
-    if is_config:
-        with contextlib.suppress(CatalogError, ValueError, RecursionError):
-            # JSON can write any letter as a code, so its texts count and not its lines.
-            texts = [WEB_ADDRESS_RE.sub("", text) for text in _loaded_texts(_load_json_no_dupes(raw, path))]
-            return [text for text in texts if IN_INERT_FOLDER_RE.search(text) or INERT_FOLDER_RE.fullmatch(text.strip())]
-        return [line for line in lines if IN_INERT_FOLDER_RE.search(line)]
-    name = posixpath.basename(path).lower()
-    if not name.endswith(PROSE_EXTENSIONS) and name not in ALLOWED_EXTENSIONLESS_TEXT_FILES:
-        return [line for line in lines if not COMMENT_START_RE.match(line) and STARTS_FROM_INERT_FOLDER_RE.search(line)]
-    found, field = [], ""
-    for line in _header(raw).decode("utf-8", "replace").splitlines():
-        if line[:1].strip() and ":" in line:
-            field = line.split(":")[0].strip("\"' ").lower()
-        if field not in TOLD_NOT_LOADED and IN_INERT_FOLDER_RE.search(line):
-            found.append(line)
-    return found
-
-
-def starts_from_inert_folder(repo_dir: Path, old_sha: str, new_sha: str, subpath: str, diff: PluginDiff) -> list[str]:
-    """Return a reason for each change that starts a file from a folder for tests, examples or documentation (D462).
-
-    A person looks at it, always. Only plain ways to start a file are found here. The reader is told to look for all
-    others, and its "unclear" makes the plugin wait just the same. The repository's own CI starts nothing on a user's
-    machine, so it is left out.
-    """
-    reasons = []
-    used = [_same(path) for path in diff.manifest_ref_paths]
-    for entry in diff.entries:
-        rel_path = entry.path[len(subpath) :].lstrip("/")
-        if entry.status == "D" or entry.new_mode not in {"100644", "100755"}:
-            continue
-        if not subpath and (_is_repository_only(rel_path) or rel_path.startswith(".github/workflows/")):
-            continue
-        if any(map(INERT_FOLDER_RE.fullmatch, rel_path.split("/")[:-1])):
-            if any(_is_within_subpath(_same(entry.path), path) for path in used):
-                reasons.append(f"a manifest, hook or server setting uses a file for tests, examples or documentation: {entry.path}")
-            continue
-        is_config = _loads_what_it_names(rel_path) or (
-            entry.path.lower().endswith(".json") and any(_is_within_subpath(_same(entry.path), path) for path in used)
-        )
-        old = b"" if entry.status == "A" else _read_git_blob(repo_dir, old_sha, entry.path)
-        known = set(_names_inert_folder(entry.path, old, is_config))
-        for text in _names_inert_folder(entry.path, _read_git_blob(repo_dir, new_sha, entry.path), is_config):
-            if text not in known:
-                shown = text_verdicts.quoted(text.strip())
-                reasons.append(f"{entry.path} now starts something from a folder for tests, examples or documentation: {shown}")
+            shown = posixpath.join(link, same(path)[len(target) :].lstrip("/")).rstrip("/")
+            if not (path.lower().endswith(".md") and shown.endswith(".md")) or set(shown.split("/")) & SENSITIVE_DIRS:
+                reasons.append(f"changed file that a symlink leads to: {path}")
                 break
     return reasons
 
@@ -2280,14 +2055,46 @@ def inspect_plugin_diff(
     new_sha: str,
     subpath: str,
 ) -> list[str]:
-    """Return every reason why this change must not merge unread."""
+    """Diff old_sha..new_sha (scoped to subpath + external symlink/manifest targets)."""
     try:
-        diff = read_plugin_diff(repo_dir, old_sha, new_sha, subpath)
-        diff_reasons = _evaluate(repo_dir, old_sha, new_sha, subpath, diff, diff.entries)
-        inert = starts_from_inert_folder(repo_dir, old_sha, new_sha, subpath, diff) if diff_reasons else []
-        return [*diff.unchecked, *inert, *diff_reasons]
-    # Upstream JSON that is nested deeply enough raises RecursionError.
-    except (CatalogError, subprocess.CalledProcessError, OSError, ValueError, RecursionError) as exc:
+        external_targets: set[str] = set()
+        manifest_ref_paths: set[str] = set()
+        pre_reasons: list[str] = []
+        subpath_err = verify_subpath_exists(repo_dir, new_sha, subpath)
+        if subpath_err is not None:
+            pre_reasons.append(subpath_err)
+        for commit in (old_sha, new_sha):
+            ext, ext_reasons = _collect_symlink_targets_and_check_ancestors(
+                repo_dir, commit, subpath
+            )
+            external_targets.update(ext)
+            pre_reasons.extend(ext_reasons)
+            refs, ref_reasons = _collect_manifest_referenced_paths(repo_dir, commit, subpath)
+            manifest_ref_paths.update(refs)
+            pre_reasons.extend(ref_reasons)
+
+        args = ["diff", "--raw", "--no-renames", "-z", old_sha, new_sha]
+        if subpath:
+            pathspecs = sorted({subpath, *external_targets, *manifest_ref_paths})
+            args.extend(["--", *pathspecs])
+        proc = git(*args, cwd=repo_dir, text=False)
+        entries = parse_diff_raw_z(proc.stdout)
+        diff_reasons = evaluate_diff_entries(
+            repo_dir,
+            old_sha,
+            new_sha,
+            subpath,
+            entries,
+            external_targets=external_targets,
+            manifest_ref_paths=manifest_ref_paths,
+            skip_repository_only=(
+                not subpath
+                and any(_is_repository_only(e.path) for e in entries)
+                and not _repository_only_dirs_in_use(repo_dir, new_sha)
+            ),
+        )
+        return [*pre_reasons, *diff_reasons]
+    except (CatalogError, subprocess.CalledProcessError, OSError, ValueError) as exc:
         return [f"diff guard failed closed: {exc}"]
 
 
@@ -2520,63 +2327,48 @@ def format_summary(
     auto_merge: bool,
     apm_crosscheck: str | None,
 ) -> str:
-    def inert(text: str | None) -> str:
-        return text_verdicts.quoted(text or "", MAX_REASON_CHARS)
-
     lines = ["## Upstream catalog pin check", ""]
     for outcome in outcomes:
         s = outcome.source
-        ref = outcome.resolved_ref.replace("`", "'")
         if outcome.status == "broken-subpath":
             lines.append(
-                f"- **{s.name}** (`{s.repo}`, `{s.track}:{ref}`): "
+                f"- **{s.name}** (`{s.repo}`, `{s.track}:{outcome.resolved_ref}`): "
                 f"keeping `{outcome.old_sha[:7]}` — **broken upstream subpath** (healthy plugins still bump; auto-merge disabled for this PR): "
-                f"{inert(outcome.error)}"
+                f"{outcome.error}"
             )
         elif outcome.error:
-            lines.append(f"- **{s.name}** (`{s.repo}`): ERROR — {inert(outcome.error)}")
+            lines.append(f"- **{s.name}** (`{s.repo}`): ERROR — {outcome.error}")
         elif outcome.status == "unchanged":
             lines.append(
-                f"- **{s.name}** (`{s.repo}`, `{s.track}:{ref}`): "
+                f"- **{s.name}** (`{s.repo}`, `{s.track}:{outcome.resolved_ref}`): "
                 f"`{outcome.old_sha[:7]}` (unchanged)"
             )
         elif outcome.status == "ahead-of-tag":
             lines.append(
-                f"- **{s.name}** (`{s.repo}`, `tag:{ref}`): "
+                f"- **{s.name}** (`{s.repo}`, `tag:{outcome.resolved_ref}`): "
                 f"keeping `{outcome.old_sha[:7]}` — ahead of latest tag "
-                f"`{ref}` (`{outcome.new_sha[:7]}`); no downgrade"
+                f"`{outcome.resolved_ref}` (`{outcome.new_sha[:7]}`); no downgrade"
             )
         elif outcome.status == "ahead-of-branch":
             lines.append(
-                f"- **{s.name}** (`{s.repo}`, `branch:{ref}`): "
+                f"- **{s.name}** (`{s.repo}`, `branch:{outcome.resolved_ref}`): "
                 f"keeping `{outcome.old_sha[:7]}` — ahead of branch "
-                f"`{ref}` (`{outcome.new_sha[:7]}`); no downgrade"
+                f"`{outcome.resolved_ref}` (`{outcome.new_sha[:7]}`); no downgrade"
             )
         else:
             compare = f"https://github.com/{s.repo}/compare/{outcome.old_sha}...{outcome.new_sha}"
-            tag_info = f"`{s.track}:{ref}`"
+            tag_info = f"`{s.track}:{outcome.resolved_ref}`"
             lines.append(
                 f"- **{s.name}** (`{s.repo}`, {tag_info}): "
                 f"[`{outcome.old_sha[:7]}...{outcome.new_sha[:7]}`]({compare})"
             )
-            reading = outcome.reading
-            if reading and reading.cleared:
-                lines.append(f"  - The AI reader ({reading.by}) read every changed file and found nothing harmful.")
-                if reading.notes:
-                    lines.append("  - Odd, but harmless:")
-                    lines += [f"    - {note}" for note in reading.notes[:MAX_REASONS_PER_PLUGIN]]
-                    if len(reading.notes) > MAX_REASONS_PER_PLUGIN:
-                        lines.append(f"    - ... and {len(reading.notes) - MAX_REASONS_PER_PLUGIN} more")
+            if outcome.cleared_by_reader:
+                lines.append("  - Texts changed. The AI reader read them and found nothing.")
             if outcome.blocked_reasons:
-                if reading and reading.harmful:
-                    lines.append("  - **The AI reader found something harmful. The owner decides:**")
-                else:
-                    lines.append("  - **Not cleared by the AI reader. The lead looks at it:**")
+                lines.append("  - **Auto-merge blocked:**")
                 shown = outcome.blocked_reasons[:MAX_REASONS_PER_PLUGIN]
-                # The reader's own reasons already quote what comes from outside.
-                own = set(reading.reasons) if reading else set()
                 for reason in shown:
-                    lines.append(f"    - {reason if reason in own else inert(reason)}")
+                    lines.append(f"    - {reason}")
                 omitted = len(outcome.blocked_reasons) - len(shown)
                 if omitted > 0:
                     lines.append(
@@ -2588,14 +2380,14 @@ def format_summary(
         lines += [
             "",
             (
-                "**Needs review:** auto-merge is off because neither the fail-closed diff guard "
-                "nor the AI reader cleared every change, or because of an error."
+                "**Needs review:** auto-merge is off because the fail-closed diff guard "
+                "flagged one or more changes or encountered an error."
             ),
         ]
     elif bumped and auto_merge:
         lines += [
             "",
-            "All changes passed the fail-closed diff guard or the AI reader; auto-merge allowed.",
+            "All changes passed the fail-closed diff guard; auto-merge allowed.",
         ]
 
     if apm_crosscheck is not None:
@@ -2608,7 +2400,7 @@ def format_summary(
     body = "\n".join(lines) + "\n"
     if len(body) > MAX_SUMMARY_CHARS:
         notice = "\n\n... (summary truncated to stay within GitHub PR body limits; inspect workflow logs and compare links)\n"
-        body = body[: MAX_SUMMARY_CHARS - len(notice)].rpartition("\n")[0].rstrip() + notice
+        body = body[: MAX_SUMMARY_CHARS - len(notice)].rstrip() + notice
     return body
 
 
@@ -2737,40 +2529,25 @@ def consult_reader(
     blocked: list[str],
     texts_dir: Path | None,
     verdicts_dir: Path | None,
-) -> tuple[list[str], text_verdicts.Reading | None]:
-    """Return the reasons that still block after the AI reader, and what it said.
+) -> list[str]:
+    """Return the reasons that still block after the AI reader, which may only lift "unread text".
 
-    It is shown every changed file, and the whole plugin if the change can start or load anything. A bump with a reason
-    that it may not lift waits anyway, so it never sees that one.
+    A bump with any other reason waits for a person anyway, so the reader never sees it.
     """
-    if not blocked or not (texts_dir or verdicts_dir):
-        return blocked, None
-    if not all(isinstance(reason, ReaderMayLift) for reason in blocked):
-        return blocked, None
-    notes = [reason for reason in blocked if not isinstance(reason, (UnreadText, HeaderRemark))]
+    unread = [r.path for r in blocked if isinstance(r, UnreadText)]
+    if not unread or len(unread) != len(blocked) or not (texts_dir or verdicts_dir):
+        return blocked
     try:
-        diff = read_plugin_diff(repo_dir, old_sha, new_sha, source.path)
-        files = [(e.path, e.status, e.old_mode, e.new_mode) for e in diff.entries]
-        plugin_files = diff.plugin_files if can_start_old_files(repo_dir, old_sha, new_sha, source.path, diff) else []
-        # The clone has no file contents, and Git would fetch them one by one.
-        for i in range(0, len(plugin_files), 500):
-            git("diff", "--numstat", EMPTY_TREE, new_sha, "--", *plugin_files[i : i + 500], cwd=repo_dir, text=False)
-        requests = text_verdicts.build_requests(
-            source.name, source.repo, repo_dir, old_sha, new_sha, files, notes, plugin_files
-        )
-    except (CatalogError, OSError, ValueError, RecursionError, subprocess.CalledProcessError) as exc:
-        why = text_verdicts.quoted(str(exc)) if type(exc) is ValueError else type(exc).__name__
-        return [f"AI reader: no verdict, the change cannot be shown to it: {why}", *blocked], None
+        request = text_verdicts.build_request(source.name, source.repo, repo_dir, old_sha, new_sha, unread)
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return ["AI reader: no verdict, the change cannot be shown to it", *blocked]
     if texts_dir:
         texts_dir.mkdir(parents=True, exist_ok=True)
-        for number, request in enumerate(requests, 1):
-            kind = "files." if "kind" in request else ""
-            target = texts_dir / f"{source.name}.{kind}{number}.json"
-            target.write_text(json.dumps(request), encoding="utf-8")
-    if not verdicts_dir:
-        return blocked, None
-    reading = text_verdicts.apply_verdicts(requests, verdicts_dir)
-    return ([] if reading.cleared else [*reading.reasons, *blocked]), reading
+        (texts_dir / f"{source.name}.json").write_text(json.dumps(request), encoding="utf-8")
+    if verdicts_dir:
+        cleared, reasons = text_verdicts.apply_verdict(request, verdicts_dir)
+        return [] if cleared else [*reasons, *blocked]
+    return blocked
 
 
 def cmd_check(apm_file: Path, sources_file: Path) -> None:
@@ -2834,10 +2611,7 @@ def write_groups(
     `auto` holds every bump that passed the diff guard. A bump that the guard
     blocked goes into the group of its own plugin. A group without a bump keeps
     the original catalog, which tells the publisher to close a stale pull request.
-    A plugin that could not be looked up holds back nothing else. Nobody knows
-    whether its pull request is stale, so its group, or an empty `auto`, is left out.
     """
-    failed = {o.source.name for o in outcomes if o.error and o.status == "unchanged"}
 
     def write(name: str, title: str, members: list[BumpOutcome], auto: bool, note: str | None) -> None:
         group = groups_dir / name
@@ -2850,12 +2624,9 @@ def write_groups(
         (group / "summary.md").write_text(format_summary(members, auto, note), encoding="utf-8")
 
     passed = [o for o in outcomes if o.status == "bumped" and not o.blocked_reasons]
-    if passed or not failed:
-        write("auto", "fix(catalog): bump pinned plugins", passed, bool(passed), crosscheck)
+    write("auto", "fix(catalog): bump pinned plugins", passed, bool(passed), crosscheck)
     for outcome in outcomes:
         name = outcome.source.name
-        if name in failed:
-            continue
         members = [outcome] if outcome.status == "bumped" and outcome.blocked_reasons else []
         write(f"review-{name}", f"fix(catalog): bump {name}", members, False, crosscheck)
 
@@ -2966,21 +2737,19 @@ def cmd_update(
                 extra_blocks: list[str] = []
                 if not is_ancestor_commit(repo_dir, entry.ref, resolved_sha):
                     kind = "diverged release or backport" if source.track == "tag" else "rewritten branch history"
-                    # The diff compares both versions in full, whatever lies between them.
                     extra_blocks.append(
-                        ReaderMayLift(
-                            f"{source.track} {ref_label} ({resolved_sha[:7]}) is not a descendant of "
-                            f"current pin {entry.ref[:7]} ({kind})"
-                        )
+                        f"{source.track} {ref_label} ({resolved_sha[:7]}) is not a descendant of "
+                        f"current pin {entry.ref[:7]} ({kind})"
                     )
                 blocked = [
                     *extra_blocks,
                     *inspect_plugin_diff(repo_dir, entry.ref, resolved_sha, source.path),
                 ]
-                blocked, reading = consult_reader(
+                unread = bool(blocked)
+                blocked = consult_reader(
                     source, repo_dir, entry.ref, resolved_sha, blocked, texts_dir, verdicts_dir
                 )
-            except (CatalogError, subprocess.CalledProcessError, OSError, ValueError, RecursionError) as exc:
+            except (CatalogError, subprocess.CalledProcessError, OSError, ValueError) as exc:
                 any_error = True
                 any_blocked = True
                 outcomes.append(
@@ -3008,7 +2777,7 @@ def cmd_update(
                     resolved_ref=ref_label,
                     status="bumped",
                     blocked_reasons=tuple(blocked),
-                    reading=reading,
+                    cleared_by_reader=unread and not blocked,
                 )
             )
 
@@ -3025,7 +2794,7 @@ def cmd_update(
         title = "fix(catalog): bump pinned plugins" if bumped_count > 0 else ""
 
     crosscheck = None if (skip_apm_crosscheck or any_error) else run_apm_crosscheck(updated_text)
-    if groups_dir:
+    if groups_dir and not any_error:
         line_by_name = {source.name: entry.ref_line_idx for source, entry in matched}
         write_groups(groups_dir, original_text, updates, outcomes, line_by_name, labels, crosscheck)
     if summary_path:
@@ -3103,10 +2872,10 @@ def main() -> int:
         help="write one directory per pull request here: auto, and review-<plugin> per plugin",
     )
     update.add_argument(
-        "--texts-dir", type=Path, help="write the requests for the AI reader here, one or more per plugin that needs it"
+        "--texts-dir", type=Path, help="write a request for the AI reader here per plugin that only has unread text"
     )
     update.add_argument(
-        "--verdicts-dir", type=Path, help="let a bump through where the verdicts of the AI reader here clear all of it"
+        "--verdicts-dir", type=Path, help="lift \"unread text\" where a verdict of the AI reader here allows it"
     )
     update.add_argument("--skip-apm-crosscheck", action="store_true")
 

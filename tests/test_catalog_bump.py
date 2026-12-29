@@ -1558,7 +1558,11 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             "_load_yaml_no_dupes",
             return_value={"name": "a", "description": "helper"},
         ):
-            self.assertEqual(_without_unread_text(cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")), [])
+            # Even a benign header waits while it is new, and not after that.
+            reasons = _without_unread_text(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""))
+            self.assertEqual(reasons, ["the header with the settings is new, changed or gone: agents/a.md"])
+            newer = _commit(self.repo, {"agents/a.md": "---\nname: a\ndescription: helper\n---\n\n# B\n"}, "text")
+            self.assertEqual(_without_unread_text(cb.inspect_plugin_diff(self.repo, new_sha, newer, "")), [])
 
     def test_blocks_extended_sensitive_filenames(self) -> None:
         for rel in (
