@@ -36,8 +36,6 @@ jobs:
           persist-credentials: false
       - name: Write one request per plugin that only waits for a reader
         id: texts
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir "${RUNNER_TEMP}/texts"
           # `bump` reports a broken plugin; here it only means no request.
