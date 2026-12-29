@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the branch-ownership guard of `scripts/publish_catalog_bump.sh` across 13 scenarios.
+"""Verify the branch-ownership guard of `scripts/publish_catalog_bump.sh` across 14 scenarios.
 
 Moved from unit tests to an hk/doctor gate per verification-altitude rules because it
 asserts behavior of the real publishing script that `.github/workflows/catalog-bump.yml` runs.
@@ -101,7 +101,7 @@ def _run_case(
         compare_payload = json.dumps({"ahead_by": 0, "commits": [], "files": []})
         if existing_remote:
             _git(work, "checkout", "-q", "-b", "catalog/bump")
-            if expect in ("recover", "close_ok", "refuse_unsigned", "replace", "refresh"):
+            if expect in ("recover", "close_ok", "refuse_unsigned", "replace", "refuse_moved", "refresh"):
                 (work / "catalog" / "apm.yml").write_text(f"v1.5\n{second_pin}", encoding="utf-8")
                 _git(work, "add", "--", "catalog/apm.yml")
                 _git(work, "commit", "-q", "-m", "bot bump")
@@ -165,7 +165,7 @@ def _run_case(
             existing_sha = _git(origin, "rev-parse", "refs/heads/catalog/bump")
             _git(work, "checkout", "-q", "main")
             _git(work, "branch", "-D", "catalog/bump")
-            if expect in ("replace", "refuse_replace"):
+            if expect in ("replace", "refuse_replace", "refuse_moved"):
                 (work / "catalog" / "apm.yml").write_text("v1.7\n", encoding="utf-8")
                 _git(work, "commit", "-q", "-m", "main moves the same pin", "--", "catalog/apm.yml")
                 _git(work, "push", "-q", "origin", "main")
@@ -242,7 +242,12 @@ def _run_case(
             "        sys.exit(1)\n"
             "    subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', 'update-ref', kv['ref'], kv['sha']], cwd=origin, check=True)\n"
             "elif len(args) >= 2 and args[0] == 'api' and '/compare/' in args[1]:\n"
-            "    sys.stdout.write((runner_tmp / 'compare.json').read_text(encoding='utf-8'))\n",
+            "    sys.stdout.write((runner_tmp / 'compare.json').read_text(encoding='utf-8'))\n"
+            # Somebody pushes right after the ownership check has read the branch.
+            f"    if {expect == 'refuse_moved'}:\n"
+            "        ref, git = 'refs/heads/catalog/bump', ['git', '-c', 'user.name=x', '-c', 'user.email=x@example.invalid']\n"
+            "        new = subprocess.check_output([*git, 'commit-tree', '-p', ref, '-m', 'late push', ref + '^{tree}'], cwd=origin, text=True)\n"
+            "        subprocess.run(['git', 'update-ref', ref, new.strip()], cwd=origin, check=True)\n",
             encoding="utf-8",
         )
         gh_stub.chmod(0o755)
@@ -263,7 +268,7 @@ def _run_case(
             check=False,
         )
         log_text = gh_log.read_text(encoding="utf-8") if gh_log.exists() else ""
-        if expect in ("refuse", "refuse_pr", "refuse_close", "refuse_human_pr", "refuse_unsigned", "refuse_replace"):
+        if expect in ("refuse", "refuse_pr", "refuse_close", "refuse_human_pr", "refuse_unsigned", "refuse_replace", "refuse_moved"):
             if proc.returncode == 0:
                 raise AssertionError(f"{name}: expected non-zero exit, got 0")
             expected_msg = {
@@ -272,13 +277,15 @@ def _run_case(
                 "refuse_pr": "Refusing to touch",
                 "refuse_close": "Refusing to close",
                 "refuse_replace": "Refusing to touch",
+                "refuse_moved": "stale info",
                 "refuse_human_pr": "non-bot or unexpected open PR(s) exist",
             }[expect]
             if expected_msg not in proc.stderr:
                 raise AssertionError(f"{name}: expected {expected_msg!r} in stderr, got: {proc.stderr!r}")
-            if "pr close" in log_text:
-                raise AssertionError(f"{name}: unexpectedly called pr close")
-            cur_sha = _git(origin, "rev-parse", "refs/heads/catalog/bump")
+            if "pr close" in log_text or "pr create" in log_text:
+                raise AssertionError(f"{name}: unexpectedly closed or created a pull request")
+            late = "^" if expect == "refuse_moved" else ""
+            cur_sha = _git(origin, "rev-parse", f"refs/heads/catalog/bump{late}")
             if cur_sha != existing_sha:
                 raise AssertionError(f"{name}: remote branch mutated ({existing_sha} -> {cur_sha})")
         elif expect == "refresh":
@@ -367,6 +374,7 @@ def main() -> int:
         ("orphan_branch_that_conflicts_is_replaced", True, "[]", "replace", False, "false"),
         ("open_pr_that_conflicts_is_replaced", True, bot_pr, "replace", False, "false"),
         ("open_pr_that_conflicts_with_maintainer_commit", True, bot_pr, "refuse_replace", False, "false"),
+        ("open_pr_that_conflicts_gets_a_late_push", True, bot_pr, "refuse_moved", False, "false"),
         ("refresh_after_main_moved_another_pin", True, bot_pr, "refresh", False, "false"),
         ("open_pr_with_maintainer_commit", True, bot_pr, "refuse_pr", False, "false"),
         ("unchanged_open_pr_with_maintainer_commit", True, bot_pr, "refuse_close", True, "false"),
