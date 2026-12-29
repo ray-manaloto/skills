@@ -1,0 +1,25 @@
+{
+  "$schema": "https://code.claude.com/schemas/plugin.json",
+  "name": "plan-clear",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Save the current plan's evidence, update a clean unpublished worktree and continue after /clear.",
+  "author": { "name": "ray-manaloto" },
+  "homepage": "https://github.com/ray-manaloto/skills",
+  "repository": "https://github.com/ray-manaloto/skills",
+  "userConfig": {
+    "automatic": {
+      "type": "boolean",
+      "title": "Clear at plan milestones",
+      "description": "Allow an automatic clear on a recorded request or completed phase after enough growth.",
+      "default": false
+    },
+    "minGrowthTokens": {
+      "type": "number",
+      "title": "Minimum context growth in tokens",
+      "description": "Required growth after the first turn of a fresh conversation.",
+      "default": 20000,
+      "min": 1
+    }
+  }
+}

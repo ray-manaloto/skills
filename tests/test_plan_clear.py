@@ -1,0 +1,351 @@
+"""Exercise plan-clear against independent local clones. No network or user hooks."""
+
+import hashlib
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "plugins/plan-clear/scripts"
+sys.path.insert(0, str(SCRIPTS))
+import worktree
+
+spec = importlib.util.spec_from_file_location("checkpoint", SCRIPTS / "__main__.py")
+checkpoint = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(checkpoint)
+
+
+class WorktreeTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.top = Path(temp.name)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.top)
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": temp.name,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_AUTHOR_NAME": "Tester",
+            "GIT_AUTHOR_EMAIL": "user@example.invalid",
+            "GIT_COMMITTER_NAME": "Tester",
+            "GIT_COMMITTER_EMAIL": "user@example.invalid",
+        }
+        override = patch.dict(os.environ, env, clear=True)
+        override.start()
+        self.addCleanup(override.stop)
+        self.source = self.top / "origin"
+        self.git("init", "-b", "main", "origin")
+        self.commit(self.source, ".gitignore", ".planning/\n*.ignored\n")
+        self.commit(self.source, "base", "original\n")
+        self.git("clone", "origin", "clone")
+        self.git("-C", "clone", "worktree", "add", "-b", "wt/test", "../work", "origin/main")
+        os.chdir(self.top / "work")
+        self.commit(self.source, "base", "new\n")
+
+    @staticmethod
+    def git(*args):
+        return subprocess.check_output(["git", *args], text=True, stderr=subprocess.PIPE).strip()
+
+    def commit(self, root, path, contents):
+        (root / path).write_text(contents)
+        self.git("-C", root, "add", "-f", "--", path)
+        self.git("-C", root, "commit", "-m", path)
+
+    def refused(self, why):
+        before = self.git("rev-parse", "HEAD"), self.git("status", "--porcelain")
+        with self.assertRaisesRegex(worktree.Refusal, why):
+            worktree.apply(worktree.preview())
+        self.assertEqual(before, (self.git("rev-parse", "HEAD"), self.git("status", "--porcelain")))
+
+    def test_fast_forward(self):
+        state = worktree.preview()
+        self.assertEqual(state["action"], "fast-forward")
+        self.assertEqual(Path("base").read_text(), "original\n")
+        worktree.apply(state)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.git("-C", self.source, "rev-parse", "HEAD"))
+        self.assertEqual(worktree.preview()["action"], "current")
+
+    def test_two_local_commits_are_rebased(self):
+        self.commit(Path.cwd(), "mine", "one\n")
+        self.commit(Path.cwd(), "mine", "two\n")
+        self.git("config", "rebase.autoStash", "true")
+        state = worktree.preview()
+        self.assertEqual(state["action"], "rebase")
+        worktree.apply(state)
+        self.assertEqual(self.git("rev-parse", "HEAD~2"), state["target"])
+        self.assertEqual(Path("mine").read_text(), "two\n")
+        self.assertEqual(Path("base").read_text(), "new\n")
+
+    def test_conflict(self):
+        self.commit(Path.cwd(), "base", "mine\n")
+        self.refused("conflict")
+        self.assertEqual(Path("base").read_text(), "mine\n")
+
+    def test_conflict_hidden_by_last_commit(self):
+        self.commit(Path.cwd(), "base", "mine\n")
+        self.commit(Path.cwd(), "base", "original\n")
+        self.refused("conflict")
+
+    def test_dirty_and_untracked(self):
+        Path("draft").write_text("untracked")
+        self.refused("dirty")
+        self.commit(Path.cwd(), "draft", "tracked")
+        Path("base").write_text("changed")
+        self.refused("dirty")
+        self.git("add", "base")
+        self.refused("dirty")
+
+    def test_published_branch_without_own_commits(self):
+        self.git("-C", self.source, "branch", "wt/test", "HEAD^")
+        self.refused("pushed branch")
+
+    def test_partially_published_under_another_name(self):
+        self.commit(Path.cwd(), "mine", "one\n")
+        self.git("-C", self.source, "fetch", str(Path.cwd()), "HEAD:refs/heads/other")
+        self.commit(Path.cwd(), "mine", "two\n")
+        self.refused("pushed commit")
+
+    def test_detached(self):
+        self.git("switch", "--detach")
+        self.refused("detached")
+
+    def test_git_operation(self):
+        gitdir = Path(self.git("rev-parse", "--absolute-git-dir"))
+        (gitdir / "MERGE_HEAD").write_text(self.git("rev-parse", "HEAD") + "\n")
+        self.refused("MERGE_HEAD")
+
+    def test_new_edits_abort_apply(self):
+        state = worktree.preview()
+        Path("new").write_text("after preview")
+        with self.assertRaisesRegex(worktree.Refusal, "dirty"):
+            worktree.apply(state)
+        self.assertEqual(Path("base").read_text(), "original\n")
+
+    def test_branch_published_between_preview_and_apply(self):
+        state = worktree.preview()
+        self.git("-C", self.source, "branch", "wt/test", "HEAD^")
+        with self.assertRaisesRegex(worktree.Refusal, "pushed"):
+            worktree.apply(state)
+        self.assertEqual(self.git("rev-parse", "HEAD"), state["head"])
+
+    def test_target_moves_during_preview(self):
+        state = worktree.preview()
+        self.commit(self.source, "extra", "more")
+        with self.assertRaisesRegex(worktree.Refusal, "remote branches changed"):
+            worktree.apply(state)
+        self.assertEqual(self.git("rev-parse", "HEAD"), state["head"])
+
+    def test_hidden_edits_and_ignore_changes(self):
+        self.commit(self.source, ".gitignore", "*.ignored\n")
+        self.refused("ignore rules")
+        self.git("update-index", "--assume-unchanged", "base")
+        Path("base").write_text("hidden")
+        self.refused("hidden")
+        self.assertEqual(Path("base").read_text(), "hidden")
+
+    def test_ignored_collision_after_preview(self):
+        self.commit(self.source, "local.ignored", "theirs")
+        self.commit(Path.cwd(), "mine", "mine")
+        state = worktree.preview()
+        Path("local.ignored").write_text("ours")
+        with self.assertRaisesRegex(worktree.Refusal, "ignored"):
+            worktree.apply(state)
+        self.assertEqual(Path("local.ignored").read_text(), "ours")
+        self.assertEqual(self.git("rev-parse", "HEAD"), state["head"])
+
+    def test_ignored_collision(self):
+        self.commit(self.source, "local.ignored", "theirs")
+        Path("local.ignored").write_text("ours")
+        self.refused("ignored")
+        self.assertEqual(Path("local.ignored").read_text(), "ours")
+
+    def test_tracked_deletion(self):
+        self.git("-C", self.source, "mv", "base", "moved")
+        self.git("-C", self.source, "commit", "-m", "rename")
+        self.refused("remove")
+
+    def test_checkpoint_is_private_and_bound_to_saved_bytes(self):
+        plan = Path(".planning/one")
+        plan.mkdir(parents=True)
+        task = plan / "task_plan.md"
+        task.write_text("Read the standing rules\n")
+        (plan / ".attestation").write_text(hashlib.sha256(task.read_bytes()).hexdigest())
+        old = task.stat()
+        transcript = self.top / "old.jsonl"
+        message = "  Keep “this”   exactly\n#2\n"
+        transcript.write_text(
+            json.dumps(
+                {
+                    "type": "user",
+                    "origin": {"kind": "human"},
+                    "message": {"content": message},
+                    "timestamp": "2025-01-01T11:00:00.005Z",
+                }
+            )
+            + "\n"
+        )
+        request = {
+            "mode": "prepare",
+            "session": "old",
+            "transcript": str(transcript),
+            "tokens": 26,
+            "inventory": {"session_crons": [{"id": "c"}], "background_tasks": [{"id": "t"}]},
+        }
+        self.assertFalse(checkpoint.handle(dict(request, dry=True))["stale"])
+        self.assertFalse(list(plan.glob("clear*")))
+        receipt = checkpoint.handle(dict(request, dry=False))
+        note = plan / receipt["name"]
+        saved = json.loads(note.read_bytes())
+        self.assertEqual(note.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(saved["owner"][0]["messages"], [message])
+        self.assertEqual(saved["session_crons"], [{"id": "c"}])
+        self.assertEqual(saved["background_tasks"], [{"id": "t"}])
+        self.assertEqual(saved["git"]["head"], self.git("rev-parse", "HEAD"))
+        with self.assertRaises(FileExistsError):
+            checkpoint.save(plan, note.name, {})
+        note.write_text("changed")
+        with self.assertRaisesRegex(worktree.Refusal, "saved facts changed"):
+            checkpoint.handle({"mode": "apply", "receipt": receipt})
+        self.assertEqual(self.git("rev-parse", "HEAD"), saved["git"]["head"])
+        self.assertEqual(task.stat().st_mtime_ns, old.st_mtime_ns)
+        self.assertEqual(task.read_text(), "Read the standing rules\n")
+
+
+class PlanTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(temp.name)
+        clean_environment = patch.dict(os.environ, {}, clear=True)
+        clean_environment.start()
+        self.addCleanup(clean_environment.stop)
+        self.plan = Path(".planning/test")
+        self.plan.mkdir(parents=True)
+        self.task = self.plan / "task_plan.md"
+        self.task.write_text("Next step\n")
+        (self.plan / ".attestation").write_text(hashlib.sha256(self.task.read_bytes()).hexdigest())
+
+    def test_binding_prevents_crossover(self):
+        (self.plan.parent / ".active_plan").write_text("test")
+        other = self.plan.parent / "another"
+        other.mkdir()
+        (other / "task_plan.md").write_text("Other")
+        with self.assertRaisesRegex(worktree.Refusal, "PLAN_ID"):
+            checkpoint.selected()
+        os.environ["PLAN_ID"] = "test"
+        self.assertEqual(checkpoint.selected(), self.plan.resolve())
+        for invalid in ("../test", "not-there", ".", "a/b"):
+            os.environ["PLAN_ID"] = invalid
+            with self.assertRaises(worktree.Refusal):
+                checkpoint.selected()
+        os.environ["PLAN_ID"] = "test"
+        os.environ["PWF_PLAN_ROOT"] = "elsewhere"
+        with self.assertRaisesRegex(worktree.Refusal, "PWF_PLAN_ROOT"):
+            checkpoint.selected()
+
+    def test_links_hold_and_attestation(self):
+        (self.plan.parent / "linked").symlink_to(self.plan.resolve())
+        os.environ["PLAN_ID"] = "linked"
+        with self.assertRaisesRegex(worktree.Refusal, "linked"):
+            checkpoint.selected()
+        self.task.write_text("changed")
+        with self.assertRaisesRegex(worktree.Refusal, "attestation"):
+            checkpoint.plan_state(self.plan)
+        (self.plan / "plan-clear.hold").touch()
+        with self.assertRaisesRegex(worktree.Refusal, "hold"):
+            checkpoint.plan_state(self.plan)
+
+    def test_answers_messages_and_compaction(self):
+        texts = ["first\n", "second  line"]
+        answer = {"answers": {"Which?": " A  +  B "}}
+        rows = [
+            {"type": "system", "message": "status"},
+            {
+                "type": "user",
+                "origin": {"kind": "human"},
+                "message": {"content": [{"type": "text", "text": t} for t in texts]},
+            },
+            {"type": "user", "origin": {"kind": "plugin"}, "message": {"content": "fake"}},
+            {"type": "user", "message": {"content": "summary"}, "isCompactSummary": True},
+            {"type": "user", "message": {"content": "sidechain"}, "isSidechain": True},
+            {
+                "type": "assistant",
+                "message": {"content": [{"type": "tool_use", "name": "AskUserQuestion", "id": "q"}]},
+            },
+            {
+                "type": "user",
+                "message": {"content": [{"type": "tool_result", "tool_use_id": "q", "content": "rendered"}]},
+                "toolUseResult": answer,
+            },
+        ]
+        path = Path("old.jsonl")
+        path.write_text(
+            "".join(json.dumps(dict(row, timestamp="2025-01-01T11:00:00.015Z")) + "\n" for row in rows)
+        )
+        message, result = list(checkpoint.owner_events(path, "old"))
+        self.assertEqual(message["messages"], texts)
+        self.assertEqual(result["answer"], answer)
+        with self.assertRaises(worktree.Refusal):
+            list(checkpoint.owner_events(path, "wrong"))
+
+    def test_stale_plan_needs_a_fresh_append(self):
+        log = self.plan / "progress.md"
+        log.write_text("Existing note\n")
+        for path in [log, self.task]:
+            os.utime(path, (1, 1))
+        path = Path("old.jsonl")
+        path.write_text(
+            json.dumps(
+                {"type": "user", "message": {"content": "Request"}, "timestamp": "2025-01-01T11:00:00.005Z"}
+            )
+        )
+        request = {"mode": "prepare", "session": "old", "transcript": str(path), "dry": True}
+        with (
+            patch.object(worktree, "preview", return_value={"remote": "origin"}),
+            patch.object(checkpoint, "pull_requests", return_value={"source": "GitHub"}),
+        ):
+            result = checkpoint.handle(request)
+            self.assertTrue(result["stale"])
+            marker = result["marker"]
+            request["proof"] = {"state": result["state"], "marker": marker, "asked": 2000}
+            for text in ["Existing note\n", "Existing note\n" + marker, "Replaced an old note\n" + marker]:
+                log.write_text(text)
+                with self.assertRaisesRegex(worktree.Refusal, "not confirmed"):
+                    checkpoint.handle(request)
+            log.write_text("Existing note\nRecorded the request.\n" + marker + "\n")
+            self.assertFalse(checkpoint.handle(request)["stale"])
+            self.assertFalse(list(self.plan.glob("clear*")))
+
+    def test_open_pull_requests_all_pages_or_stop(self):
+        def pr(n):
+            return {"number": n, "title": "one", "head": {"ref": "feature", "sha": "a" * 40}}
+
+        with patch.object(checkpoint, "git", return_value="git@github.com:acme/repo.git"):
+            with patch.object(checkpoint, "run", return_value=json.dumps([[pr(1)], [pr(2)]])) as run:
+                self.assertEqual([p["number"] for p in checkpoint.pull_requests("origin")["open"]], [1, 2])
+                self.assertIn("repos/acme/repo/pulls?state=open&per_page=100", run.call_args.args)
+            with (
+                patch.object(checkpoint, "run", side_effect=worktree.Refusal("gh api failed")),
+                self.assertRaisesRegex(worktree.Refusal, "gh api failed"),
+            ):
+                checkpoint.pull_requests("origin")
+
+    def test_unignored_checkpoint_refused(self):
+        with (
+            patch.object(checkpoint, "git", side_effect=worktree.Refusal("check failed")),
+            self.assertRaisesRegex(worktree.Refusal, "ignored"),
+        ):
+            checkpoint.save(self.plan, "clear-" + "a" * 32 + ".json", {})
+        self.assertFalse(list(self.plan.glob("clear*")))
+
+
+if __name__ == "__main__":
+    unittest.main()

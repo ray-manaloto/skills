@@ -1,0 +1,216 @@
+"""Preview a fast-forward or a linear rebase without changing any local ref."""
+
+import hashlib
+import os
+import subprocess
+from pathlib import Path
+
+
+class Refusal(Exception):
+    """Only fixed, non-sensitive explanations cross the boundary to the UI."""
+
+
+def run(*args, stdin=None):
+    try:
+        result = subprocess.run(
+            args,
+            input=stdin or "",
+            text=True,
+            capture_output=True,
+            timeout=30,
+            check=False,
+            env={
+                **os.environ,
+                "GIT_OPTIONAL_LOCKS": "0",
+                "GIT_TERMINAL_PROMPT": "0",
+                "GIT_NO_REPLACE_OBJECTS": "1",
+                "GH_PROMPT_DISABLED": "1",
+            },
+        )
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        raise Refusal(f"{args[0]} unavailable, timed out or returned unreadable text")
+    if result.returncode:
+        raise Refusal(f"{args[0]} {args[1]} failed")
+    return result.stdout.rstrip("\n")
+
+
+def git(*args, **kwargs):
+    return run("git", *args, **kwargs)
+
+
+def clean():
+    if Path(git("rev-parse", "--show-toplevel")).resolve() != Path.cwd():
+        raise Refusal("start at the worktree root")
+    directory, common = git(
+        "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"
+    ).splitlines()
+    for marker in (
+        "MERGE_HEAD",
+        "MERGE_AUTOSTASH",
+        "REBASE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+        "BISECT_START",
+        "FETCH_HEAD.lock",
+        "index.lock",
+        "HEAD.lock",
+    ):
+        if os.path.lexists(Path(directory, marker)):
+            raise Refusal(f"Git operation in progress ({marker})")
+    if git("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"):
+        raise Refusal("dirty worktree")
+    if any(
+        item and (item[0].islower() or item[0] == "S") for item in git("ls-files", "-v", "-z").split("\0")
+    ):
+        raise Refusal("hidden index entries prevent checking for edits")
+    branch = git("branch", "--show-current")
+    if not branch:
+        raise Refusal("detached HEAD")
+    ref = "refs/heads/" + branch
+    if any(
+        os.path.lexists(Path(common, lock)) for lock in (ref + ".lock", "packed-refs.lock", "config.lock")
+    ):
+        raise Refusal("Git operation in progress (ref lock)")
+    if git("rev-parse", "--is-shallow-repository") != "false":
+        raise Refusal("shallow history cannot prove branch ownership")
+    return ref, git("rev-parse", "--verify", "HEAD")
+
+
+def remote_heads(remote):
+    if git("remote", "get-url", "--push", "--all", remote) != git("remote", "get-url", remote):
+        raise Refusal("separate push destination cannot be checked safely")
+    heads = {}
+    default = None
+    for line in git("ls-remote", "--symref", "--", remote, "HEAD", "refs/heads/*").splitlines():
+        value, ref = line.split("\t")
+        if value.startswith("ref: "):
+            default = value[5:]
+        elif ref.startswith("refs/heads/"):
+            heads[ref] = value
+    return heads, default
+
+
+def ensure_objects(remote, refs):
+    # No tracking ref, FETCH_HEAD, tags, pruning or submodule updates, even with
+    # custom fetch refspecs. An unknown tip makes the publication check fail.
+    check = git("cat-file", "--batch-check=%(objecttype)", stdin="\n".join(refs.values()) + "\n")
+    missing = [ref for ref, kind in zip(refs, check.splitlines()) if kind != "commit"]
+    if missing:
+        git(
+            "fetch",
+            "--no-write-fetch-head",
+            "--no-tags",
+            "--no-prune",
+            "--no-auto-maintenance",
+            "--no-recurse-submodules",
+            "--refmap=",
+            "--stdin",
+            "--",
+            remote,
+            stdin="\n".join(missing) + "\n",
+        )
+
+
+def publication(ref):
+    remotes = git("remote").splitlines()
+    if not remotes or ("origin" not in remotes and len(remotes) > 1):
+        raise Refusal("no unambiguous upstream remote")
+    remote = "origin" if "origin" in remotes else remotes[0]
+    if any(name.startswith("-") for name in remotes):
+        raise Refusal("unsupported remote name")
+    known = git("for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/").splitlines()
+    targets, base = {}, None
+    for name in remotes:
+        heads, default = remote_heads(name)
+        if ref in heads or any(line.startswith(f"refs/remotes/{name}/{ref[11:]} ") for line in known):
+            raise Refusal("pushed branch")
+        targets[name] = heads
+        if name == remote:
+            base = "refs/heads/main" if "refs/heads/main" in heads else default
+    if not base or base not in targets[remote]:
+        raise Refusal("upstream has no main or default branch")
+    fingerprint = hashlib.sha256(repr((remote, base, targets, known)).encode()).hexdigest()
+    return remote, base, targets, known, fingerprint
+
+
+def check_paths(head, new):
+    if git("diff", "--no-renames", "--name-only", "--diff-filter=DT", "-z", head, new):
+        raise Refusal("update would remove or replace a tracked path")
+    if git("diff", "--name-only", "-z", head, new, "--", ".gitignore", ".planning"):
+        raise Refusal("update changes the plan folder or its ignore rules")
+    for path in git("diff", "--no-renames", "--name-only", "--diff-filter=A", "-z", head, new).split("\0"):
+        if path and (
+            os.path.lexists(path)
+            or any(p.is_symlink() or (p.exists() and not p.is_dir()) for p in Path(path).parents)
+        ):
+            raise Refusal("update would overwrite an ignored path")
+
+
+def preview():
+    ref, head = clean()
+    remote, base, targets, known, fingerprint = publication(ref)
+    target = targets[remote][base]
+    ensure_objects(remote, {base: target})
+    behind, ahead = map(int, git("rev-list", "--left-right", "--count", f"{target}...{head}").split())
+    if ahead:
+        if not git("merge-base", target, head):
+            raise Refusal("unrelated histories")
+        if git("rev-list", "--merges", "--max-count=1", f"{target}..{head}"):
+            raise Refusal("local merge history requires manual sync")
+        # Even a single published commit beneath an unpushed tip forbids replay.
+        first = git("rev-list", "--reverse", f"{target}..{head}").splitlines()[0]
+        tips = {line.split()[1] for line in known}
+        for name, heads in targets.items():
+            ensure_objects(name, heads)
+            tips.update(heads.values())
+        if not git(
+            "rev-list", "--max-count=1", "--stdin", stdin=first + "\n" + "".join(f"^{t}\n" for t in tips)
+        ):
+            raise Refusal("pushed commit in branch history")
+    action = "current" if not behind else "rebase" if ahead else "fast-forward"
+    new = head if not behind else target
+    if action == "rebase":
+        # Git's in-memory rebase checks *each* commit, including conflicts
+        # hidden by a clean merge of the final trees. Never start a sequencer.
+        try:
+            result = git("replay", "--ref-action=print", f"--onto={target}", f"{target}..{ref}").split()
+        except Refusal:
+            raise Refusal("rebase conflict or Git lacks replay --ref-action=print")
+        if len(result) != 4 or result[:2] != ["update", ref] or result[3] != head:
+            raise Refusal("unexpected rebase preview")
+        new = result[2]
+        if int(git("rev-list", "--count", f"{target}..{new}")) != ahead:
+            raise Refusal("rebase would drop commits")
+    check_paths(head, new)
+    return {
+        "branch": ref[11:],
+        "head": head,
+        "remote": remote,
+        "publication": fingerprint,
+        "upstream": f"{remote}/{base[11:]}",
+        "target": target,
+        "action": action,
+        "new": new,
+        "ahead": ahead,
+        "behind": behind,
+    }
+
+
+def apply(state):
+    ref = "refs/heads/" + state["branch"]
+    if publication(ref)[-1] != state["publication"]:
+        raise Refusal("remote branches changed since the preview")
+    check_paths(state["head"], state["new"])
+    if clean() != (ref, state["head"]):
+        raise Refusal("worktree changed during preparation")
+    if state["action"] == "fast-forward":
+        git("merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", state["target"])
+    elif state["action"] == "rebase":
+        # Install the exact conflict-checked replay. --keep refuses local edits,
+        # unlike a hard reset. No other branch moves and no stash is needed.
+        git("reset", "--keep", state["new"])
+    if clean() != (ref, state["new"]):
+        raise Refusal("could not verify the updated worktree")
