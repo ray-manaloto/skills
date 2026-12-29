@@ -1,5 +1,5 @@
 import type { EngineInterface, Register } from 'claude-code'
-import { busy, growth, inventoryOf, milestone, missing } from './guards'
+import { busy, growth, inventoryOf, milestone, missing, swapBaseline } from './guards'
 import type { Inventory, Plan } from './guards'
 
 type Receipt = {
@@ -21,6 +21,7 @@ type Cycle = {
   before?: Inventory
   tokens?: number
   fresh?: string
+  answered?: number
   proof?: { state: Receipt['state'], asked: number, marker: string }
 }
 
@@ -175,7 +176,7 @@ async function recover($: EngineInterface, c: Cycle, why: string) {
 }
 
 async function rememberSwap($: EngineInterface, c: Cycle, id: string) {
-  await $.store.set(key(id), 'waiting')
+  await $.store.set(key(id), swapBaseline(c.answered))
   await $.store.set(key(c.old), c.tokens!)
 }
 
@@ -363,6 +364,16 @@ export const register: Register = (on, options) => {
         await compare($, c, e.reason, tokens, after)
         await checkpoint($, false)
       })
+    } else if (c?.phase === 'starting' && c.fresh === id && e.reason === 'answer') {
+      // The person's own turn can finish in the new conversation before or
+      // while seed stores 'waiting'. Its measurement is the growth baseline.
+      try {
+        const tokens = (await $.session.usage()).context.tokens ?? 0
+        if (tokens > 0) {
+          c.answered = tokens
+          await $.store.set(key(id), tokens)
+        }
+      } catch (err) { report($, describe(err), true) }
     } else if (c?.phase === 'updating' && c.old === id) {
       if (e.reason !== 'answer') finish($, c, 'plan update ' + e.reason)
       else { c.phase = 'checking'; schedule($, c) }

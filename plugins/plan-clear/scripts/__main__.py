@@ -225,13 +225,18 @@ def handle(request):
         return {"plan": folder.name, "text": text}
     if mode in ("apply", "verify"):
         receipt = request["receipt"]
-        if (
-            receipt["state"] != state
-            or hashlib.sha256(read(folder / receipt["name"])).hexdigest() != receipt["sha"]
-        ):
-            raise Refusal("plan or saved facts changed before clear")
+
+        def recheck():
+            # plan_state() also refuses while plan-clear.hold exists.
+            if (
+                receipt["state"] != plan_state(folder)[0]
+                or hashlib.sha256(read(folder / receipt["name"])).hexdigest() != receipt["sha"]
+            ):
+                raise Refusal("plan or saved facts changed before clear")
+
+        recheck()
         if mode == "apply":
-            worktree.apply(receipt["git"])
+            worktree.apply(receipt["git"], recheck)
         elif worktree.clean() != ("refs/heads/" + receipt["git"]["branch"], receipt["git"]["new"]):
             raise Refusal("worktree moved before clear")
         return {}

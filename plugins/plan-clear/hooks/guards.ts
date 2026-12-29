@@ -43,6 +43,13 @@ export function growth(baseline: unknown, now: number, minimum: number) {
   if (now - baseline < minimum) return 'need ' + (minimum - now + baseline) + ' more context tokens'
 }
 
+// What seed stores for the conversation a clear opened: the measurement of a
+// person's answer that already finished there, otherwise 'waiting' until the
+// first continuation finishes.
+export function swapBaseline(answered: number | undefined) {
+  return answered !== undefined && Number.isSafeInteger(answered) && answered > 0 ? answered : 'waiting'
+}
+
 // PWF phase status and tracked request/issue checkboxes. Ignore code examples,
 // ordinary phase checklists and changes to prose such as the Next Step itself.
 function records(markdown: string) {

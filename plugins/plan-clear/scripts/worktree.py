@@ -258,8 +258,11 @@ def preview(deadline=None):
     }
 
 
-def apply(state):
+def apply(state, recheck):
     # The engine allows ten minutes for this call, including all preflight checks.
+    # recheck() reads the plan, its saved facts and the hold file again: a
+    # rollout can start during the slow remote lookup, so it runs right before
+    # each command that moves the branch.
     deadline = time.monotonic() + 480
     ref = "refs/heads/" + state["branch"]
     if publication(ref, deadline)[-1] != state["publication"]:
@@ -270,6 +273,7 @@ def apply(state):
     if clean() != (ref, state["head"]):
         raise Refusal("worktree changed during preparation")
     if state["action"] == "fast-forward":
+        recheck()
         git(
             "merge",
             "--ff-only",
@@ -283,6 +287,7 @@ def apply(state):
         # unlike a hard reset. No other branch moves and no stash is needed.
         # Read-only status does not persist a changed stat cache for a clean file.
         git("update-index", "--refresh", deadline=deadline)
+        recheck()
         git("reset", "--keep", state["new"], deadline=deadline)
     if clean() != (ref, state["new"]):
         raise Refusal("could not verify the updated worktree")

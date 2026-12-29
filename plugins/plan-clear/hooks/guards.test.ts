@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { busy, growth, milestone, missing } from './guards'
+import { busy, growth, milestone, missing, swapBaseline } from './guards'
 import type { Inventory } from './guards'
 
 const idle = { status: 'idle' } as const
@@ -59,4 +59,13 @@ test('a newly recorded or finished request and a completed phase are milestones'
   expect(milestone(plan(phase), { ...plan(request), plan: 'other' })).toBe(false)
   expect(milestone(plan(phase), plan(phase + '- [x] ordinary substep'))).toBe(false)
   expect(milestone(plan(phase), plan(phase + '~~~\n#12 demo\n~~~'))).toBe(false)
+})
+
+test('an answer that finished before the seed stays the new baseline', () => {
+  // A person's turn can finish in the new conversation before seed stores a
+  // baseline. Its measurement stands; otherwise the continuation sets one.
+  expect(swapBaseline(40_000)).toBe(40_000)
+  expect(growth(swapBaseline(40_000), 65_000, 20_000)).toBe(undefined)
+  expect(swapBaseline(undefined)).toBe('waiting')
+  expect(swapBaseline(0)).toBe('waiting')
 })
