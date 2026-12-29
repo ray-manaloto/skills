@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import fnmatch
+import http.client
 import itertools
 import json
 import os
@@ -713,7 +714,7 @@ def _github_latest_release_tag(repo: str) -> str:
     except urllib.error.HTTPError as exc:
         status, target = exc.code, exc.headers.get("Location") or ""
         exc.close()
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         raise CatalogError(f"{repo}: the page of the latest release cannot be read: {type(exc).__name__}") from None
     found = re.fullmatch(rf"(?i:{re.escape(page)})/tag/([!-~]+)", target)
     tag = urllib.parse.unquote(found[1]) if status == 302 and found else ""

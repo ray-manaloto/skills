@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import email
+import http.client
 import io
 import json
 import os
@@ -325,7 +326,16 @@ class CatalogParsingTests(unittest.TestCase):
                             cb._github_latest_release_tag("o/demo")
                 # One request, no other host and no token.
                 self.assertEqual([request.full_url for request in asked], [f"{base}/latest"])
-                self.assertNotIn("Authorization", asked[0].headers)
+                self.assertFalse(asked[0].has_header("Authorization"))
+
+    def test_a_broken_answer_about_a_release_is_an_error_of_that_plugin(self) -> None:
+        for error in (http.client.BadStatusLine("x"), http.client.IncompleteRead(b""), TimeoutError()):
+            with (
+                self.subTest(error=type(error).__name__),
+                mock.patch.object(urllib.request.HTTPSHandler, "https_open", side_effect=error),
+                self.assertRaises(cb.CatalogError),
+            ):
+                cb._github_latest_release_tag("o/demo")
 
     def test_run_apm_crosscheck_strips_tokens_and_catches_timeout(self) -> None:
         seen_envs: list[dict[str, str]] = []
