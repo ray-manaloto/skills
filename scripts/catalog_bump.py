@@ -209,7 +209,7 @@ ALLOWED_DIFF_STATES = frozenset(
 SPECIAL_GIT_MODES = frozenset({"120000", "160000"})
 SKILL_HEADER_RE = re.compile(rb"\A---[ \t]*\r?\n.*?^---[ \t]*(?:\r?\n|\Z)", re.DOTALL | re.MULTILINE)
 VERSIONED_MANIFESTS = frozenset({"plugin.json", "marketplace.json", "gemini-extension.json", "package.json"})
-VERSION_NUMBER_RE = re.compile(r"v?\d[\w.+-]{0,60}")
+VERSION_NUMBER_RE = re.compile(r"v?\d[\w.+-]{0,60}", re.ASCII)
 FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z_][\w-]*):(?:\s*(.*))?$")
 FORBIDDEN_FRONTMATTER_KEY_RE = re.compile(
     r"^[ \t]*(hooks|mcpservers|mcp_servers|mcp-servers|permissionmode)[ \t]*:",

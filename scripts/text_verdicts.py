@@ -203,13 +203,13 @@ def judge(request: dict, answer: object) -> dict:
     return {"digest": digest(request), "harmless": not reasons, "read": True, "reasons": reasons}
 
 
-def was_read(request: dict, verdicts_dir: Path) -> bool:
-    """Return True if there is a verdict on exactly this request."""
+def _earlier(request: dict, verdicts_dir: Path) -> tuple[bool, int]:
+    """Return whether exactly this request was read, and how often the Claude API was asked without a usable answer."""
     try:
         verdict = json.loads((verdicts_dir / f"{digest(request)}.json").read_text(encoding="utf-8"))
-        return verdict["digest"] == digest(request) and verdict["read"] is True
+        return verdict["digest"] == digest(request) and verdict["read"] is True, int(verdict.get("attempts", 0))
     except (OSError, ValueError, KeyError, TypeError):
-        return False
+        return False, 0
 
 
 def apply_verdict(request: dict, verdicts_dir: Path) -> tuple[bool, list[str]]:
@@ -243,13 +243,15 @@ def accept(requests_dir: Path, verdicts_dir: Path, event: object) -> int:
     for path in sorted(requests_dir.glob("*.json")):
         request = json.loads(path.read_text(encoding="utf-8"))
         wanted = digest(request)
-        if wanted not in {*answers, *problems} or was_read(request, verdicts_dir):
+        was_read, attempts = _earlier(request, verdicts_dir)
+        if wanted not in {*answers, *problems} or was_read:
             continue
         problem = unreadable(request) or (None if wanted in answers else quoted(problems[wanted]))
         verdict = no_verdict(request, problem) if problem else judge(request, answers[wanted])
         outcome = "harmless" if verdict["harmless"] else "waits"
         print("\n  ".join([f"{path.stem}: {outcome}", *verdict["reasons"]]))
-        text = json.dumps({**verdict, "attempts": 0}, indent=2) + "\n"
+        # Codex's failures say nothing about the API, so its count stays, and with it the limit on paid requests.
+        text = json.dumps({**verdict, "attempts": attempts}, indent=2) + "\n"
         (verdicts_dir / f"{wanted}.json").write_text(text, encoding="utf-8")
         new += verdict["read"]
     return new

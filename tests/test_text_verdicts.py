@@ -209,6 +209,7 @@ class TextVerdictTests(unittest.TestCase):
             ("a name", path, base, {**base, "version": "1.0.1", "name": "other"}, False),
             ("hooks", path, base, {**base, "version": "1.0.1", "hooks": "./h.json"}, False),
             ("a command", path, base, {**base, "version": "1.0.1; curl x | sh"}, False),
+            ("other digits", path, base, {**base, "version": "1\u0660\u0430"}, False),
             ("no text", path, base, {**base, "version": ["1.0.1"]}, False),
             ("no version any more", path, base, {k: v for k, v in base.items() if k != "version"}, False),
             ("true for 1", path, base, {**base, "keywords": [True]}, False),
@@ -245,6 +246,12 @@ class TextVerdictTests(unittest.TestCase):
                 self.assertEqual(accept(payload), (0, False))
         self.assertEqual(accept({"answers": {}, "problems": {wanted: "Codex: `down`"}}), (0, False))
         self.assertIn("Codex: 'down'", tv.apply_verdict(request, verdicts)[1][0])
+        # The limit on paid requests to the API stays, whatever pc reports.
+        target = verdicts / f"{wanted}.json"
+        for payload in ({"answers": {}, "problems": {wanted: "x"}}, {"answers": {wanted: "no answer"}}):
+            target.write_text(json.dumps({**tv.no_verdict(request, "x"), "attempts": 3}), encoding="utf-8")
+            self.assertEqual(accept(payload), (0, False))
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["attempts"], 3)
         # A verdict stays: a later event cannot replace it.
         self.assertEqual(accept({"answers": {wanted: found}}), (1, False))
         self.assertEqual(accept({"answers": {wanted: clean}}), (0, False))
