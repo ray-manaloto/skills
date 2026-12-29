@@ -53,6 +53,13 @@ class WorktreeTest(unittest.TestCase):
     def git(*args):
         return subprocess.check_output(["git", *args], text=True, stderr=subprocess.PIPE).strip()
 
+    @staticmethod
+    def has_replay_preview():
+        help_text = subprocess.run(
+            ["git", "replay", "-h"], check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+        )
+        return b"--ref-action" in help_text.stdout
+
     def commit(self, root, path, contents):
         (root / path).write_text(contents)
         self.git("-C", root, "add", "-f", "--", path)
@@ -76,6 +83,9 @@ class WorktreeTest(unittest.TestCase):
         self.commit(Path.cwd(), "mine", "one\n")
         self.commit(Path.cwd(), "mine", "two\n")
         self.git("config", "rebase.autoStash", "true")
+        if not self.has_replay_preview():
+            self.refused("lacks replay")
+            return
         state = worktree.preview()
         self.assertEqual(state["action"], "rebase")
         worktree.apply(state)
@@ -152,7 +162,8 @@ class WorktreeTest(unittest.TestCase):
 
     def test_ignored_collision_after_preview(self):
         self.commit(self.source, "local.ignored", "theirs")
-        self.commit(Path.cwd(), "mine", "mine")
+        if self.has_replay_preview():
+            self.commit(Path.cwd(), "mine", "mine")
         state = worktree.preview()
         Path("local.ignored").write_text("ours")
         with self.assertRaisesRegex(worktree.Refusal, "ignored"):
@@ -161,10 +172,11 @@ class WorktreeTest(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD"), state["head"])
 
     def test_ignored_collision(self):
-        self.commit(self.source, "local.ignored", "theirs")
-        Path("local.ignored").write_text("ours")
+        name = "local\rfile.ignored"
+        self.commit(self.source, name, "theirs")
+        Path(name).write_text("ours")
         self.refused("ignored")
-        self.assertEqual(Path("local.ignored").read_text(), "ours")
+        self.assertEqual(Path(name).read_text(), "ours")
 
     def test_tracked_deletion(self):
         self.git("-C", self.source, "mv", "base", "moved")
@@ -210,6 +222,8 @@ class WorktreeTest(unittest.TestCase):
         self.assertEqual(saved["git"]["head"], self.git("rev-parse", "HEAD"))
         with self.assertRaises(FileExistsError):
             checkpoint.save(plan, note.name, {})
+        with self.assertRaisesRegex(worktree.Refusal, "worktree moved"):
+            checkpoint.handle({"mode": "verify", "receipt": receipt})
         note.write_text("changed")
         with self.assertRaisesRegex(worktree.Refusal, "saved facts changed"):
             checkpoint.handle({"mode": "apply", "receipt": receipt})
@@ -295,6 +309,13 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(result["answer"], answer)
         with self.assertRaises(worktree.Refusal):
             list(checkpoint.owner_events(path, "wrong"))
+
+    def test_empty_or_header_only_transcript_stops_the_clear(self):
+        path = Path("old.jsonl")
+        for text in ("", '{"type":"system","message":"starting"}\n'):
+            path.write_text(text)
+            with self.assertRaisesRegex(worktree.Refusal, "no saved conversation"):
+                list(checkpoint.owner_events(path, "old"))
 
     def test_stale_plan_needs_a_fresh_append(self):
         log = self.plan / "progress.md"

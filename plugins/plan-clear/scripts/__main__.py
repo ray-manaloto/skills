@@ -77,6 +77,7 @@ def owner_events(path, session):
     if path.name != session + ".jsonl" or path.is_symlink() or not path.is_file():
         raise Refusal("no saved transcript for this session")
     questions = set()
+    saw_message = False
     with path.open(encoding="utf-8") as stream:
         for line in stream:
             row = json.loads(line)
@@ -84,6 +85,7 @@ def owner_events(path, session):
                 continue
             if row.get("type") not in ("assistant", "user"):
                 continue
+            saw_message = True
             content = row["message"]["content"]
             blocks = content if isinstance(content, list) else []
             if row.get("type") == "assistant":
@@ -115,6 +117,8 @@ def owner_events(path, session):
                 timestamp = row["timestamp"]
                 moment = datetime.strptime(timestamp, "%Y-%m-%dT%H:%M:%S.%f%z")
                 yield dict(timestamp=timestamp, timeMs=round(moment.timestamp() * 1000), **record)
+    if not saw_message:
+        raise Refusal("session transcript has no saved conversation")
 
 
 def pull_requests(remote):

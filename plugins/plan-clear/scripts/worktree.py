@@ -14,8 +14,7 @@ def run(*args, stdin=None):
     try:
         result = subprocess.run(
             args,
-            input=stdin or "",
-            text=True,
+            input=(stdin or "").encode(),
             capture_output=True,
             timeout=30,
             check=False,
@@ -27,11 +26,13 @@ def run(*args, stdin=None):
                 "GH_PROMPT_DISABLED": "1",
             },
         )
+        # Git's NUL-delimited pathnames can contain literal carriage returns.
+        output = result.stdout.decode()
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
         raise Refusal(f"{args[0]} unavailable, timed out or returned unreadable text")
     if result.returncode:
         raise Refusal(f"{args[0]} {args[1]} failed")
-    return result.stdout.rstrip("\n")
+    return output.rstrip("\n")
 
 
 def git(*args, **kwargs):
@@ -156,7 +157,9 @@ def preview():
     ensure_objects(remote, {base: target})
     behind, ahead = map(int, git("rev-list", "--left-right", "--count", f"{target}...{head}").split())
     if ahead:
-        if not git("merge-base", target, head):
+        try:
+            git("merge-base", target, head)
+        except Refusal:
             raise Refusal("unrelated histories")
         if git("rev-list", "--merges", "--max-count=1", f"{target}..{head}"):
             raise Refusal("local merge history requires manual sync")

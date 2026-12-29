@@ -123,8 +123,6 @@ async function prepare($: EngineInterface, c: Cycle) {
   report($, 'saved ' + receipt.name + ', ' + summary)
   await helper($, c.root, { mode: 'apply', receipt })
   await quiet($, c)
-  await helper($, c.root, { mode: 'verify', receipt })
-  await quiet($, c)
   c.phase = 'queued'
   // A clear ends the old timer. Only the matching SessionStart may seed.
   await $.command.run({ command: 'clear' })
@@ -178,7 +176,8 @@ async function seed($: EngineInterface, c: Cycle) {
 async function compare($: EngineInterface, c: Cycle, reason: string) {
   const after = stop?.id === c.fresh ? stop?.inventory : undefined
   const lost = after && c.before ? missing(c.before, after) : ['inventory unavailable']
-  const notice = lost.length ? ', missing ' + lost.join(', ') : ', tasks and crons accounted for'
+  const notice = !after ? ', task and cron inventory unavailable'
+    : lost.length ? ', missing ' + lost.join(', ') : ', tasks and crons accounted for'
   try {
     const tokens = (await $.session.usage()).context.tokens ?? 0
     const result = { session: c.fresh, reason, tokens, ...after, missing: lost }
@@ -209,7 +208,7 @@ async function checkpoint($: EngineInterface, trigger: boolean) {
 export const register: Register = (on, options) => {
   minimum = Number(options.minGrowthTokens ?? 20_000)
   on('session.start', async ($, e, next) => {
-    automatic = e.isInteractive && options.automatic === true
+    automatic = e.isInteractive && e.surface === 'terminal' && options.automatic === true
     if (e.isInteractive) {
       await $.command.register({ name: 'plan-clear', description: 'Save facts, sync and continue from the plan',
         argumentHint: '[dry-run|status|cancel]', isTerminalOnly: true, immediate: true })
@@ -244,7 +243,11 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.start', ($, e, next) => {
-    if (!e.agentId) stop = undefined
+    if (!e.agentId) {
+      stop = undefined
+      if (cycle && ['checking', 'queued', 'clearing'].includes(cycle.phase))
+        cycle.changed = 'another turn started'
+    }
     return next(e)
   })
 
@@ -269,6 +272,8 @@ export const register: Register = (on, options) => {
     const c = cycle
     if (c?.phase === 'queued' && !e.id && e.messages?.length === 0) {
       try {
+        await quiet($, c, true)
+        await helper($, c.root, { mode: 'verify', receipt: c.receipt })
         await quiet($, c, true)
         c.phase = 'clearing'
       }
