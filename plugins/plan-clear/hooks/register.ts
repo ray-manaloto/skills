@@ -182,8 +182,9 @@ async function compare($: EngineInterface, c: Cycle, reason: string) {
     const tokens = (await $.session.usage()).context.tokens ?? 0
     const result = { session: c.fresh, reason, tokens, ...after, missing: lost }
     await helper($, c.root, { mode: 'result', plan: c.receipt?.state.plan, name: c.receipt?.name, result })
-    if (reason !== 'answer' || !after || !c.fresh || tokens < 1)
-      throw new Stop('first turn ' + reason)
+    if (reason !== 'answer') throw new Stop('first turn ' + reason)
+    if (!after || !c.fresh) throw new Stop('could not verify first turn')
+    if (tokens < 1) throw new Stop('first turn context measurement unavailable')
     await $.store.set(key(c.fresh), tokens)
     finish($, c, c.receipt?.git.action + ', ' + c.tokens + ' → ' + tokens + ' tokens' + notice, !!lost.length)
   } catch (err) { await recover($, c, describe(err) + notice) }

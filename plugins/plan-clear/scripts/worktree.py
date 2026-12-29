@@ -140,7 +140,8 @@ def publication(ref):
 def check_paths(head, new):
     if git("diff", "--no-renames", "--name-only", "--diff-filter=DT", "-z", head, new):
         raise Refusal("update would remove or replace a tracked path")
-    if git("diff", "--name-only", "-z", head, new, "--", ".gitignore", ".planning"):
+    # Tree pathspecs are case sensitive even on a case-insensitive worktree.
+    if git("diff", "--name-only", "-z", head, new, "--", ":(icase).gitignore", ":(icase).planning"):
         raise Refusal("update changes the plan folder or its ignore rules")
     for path in git("diff", "--no-renames", "--name-only", "--diff-filter=A", "-z", head, new).split("\0"):
         if path and (

@@ -115,7 +115,8 @@ def owner_events(path, session):
                     record["answer"] = row.get("toolUseResult") or block["content"]
             if record:
                 timestamp = row["timestamp"]
-                moment = datetime.strptime(timestamp, "%Y-%m-%dT%H:%M:%S.%f%z")
+                fmt = "%Y-%m-%dT%H:%M:%S.%f%z" if "." in timestamp else "%Y-%m-%dT%H:%M:%S%z"
+                moment = datetime.strptime(timestamp, fmt)
                 yield dict(timestamp=timestamp, timeMs=round(moment.timestamp() * 1000), **record)
     if not saw_message:
         raise Refusal("session transcript has no saved conversation")

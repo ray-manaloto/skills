@@ -160,6 +160,15 @@ class WorktreeTest(unittest.TestCase):
         self.refused("hidden")
         self.assertEqual(Path("base").read_text(), "hidden")
 
+    def test_case_variant_cannot_change_the_plan_folder(self):
+        (self.source / ".PLANNING").mkdir()
+        self.commit(self.source, ".PLANNING/note", "new plan")
+        self.refused("plan folder")
+
+    def test_case_variant_cannot_change_the_ignore_file(self):
+        self.commit(self.source, ".GitIgnore", "different\n")
+        self.refused("ignore rules")
+
     def test_ignored_collision_after_preview(self):
         self.commit(self.source, "local.ignored", "theirs")
         if self.has_replay_preview():
@@ -309,6 +318,18 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(result["answer"], answer)
         with self.assertRaises(worktree.Refusal):
             list(checkpoint.owner_events(path, "wrong"))
+
+    def test_owner_time_with_whole_seconds_still_requires_a_zone(self):
+        path = Path("old.jsonl")
+        row = {"type": "user", "message": {"content": "Keep me"}}
+        for stamp in ("2025-01-01T11:00:00Z", "2025-01-01T12:00:00+01:00"):
+            path.write_text(json.dumps(dict(row, timestamp=stamp)))
+            (event,) = checkpoint.owner_events(path, "old")
+            self.assertEqual(event["timestamp"], stamp)
+            self.assertEqual(event["timeMs"], 1735729200000)
+        path.write_text(json.dumps(dict(row, timestamp="2025-01-01T11:00:00")))
+        with self.assertRaises(ValueError):
+            list(checkpoint.owner_events(path, "old"))
 
     def test_empty_or_header_only_transcript_stops_the_clear(self):
         path = Path("old.jsonl")
