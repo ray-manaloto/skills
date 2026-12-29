@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Open, refresh or close the pull request of one catalog bump group.
+# Open, refresh, replace or close the pull request of one catalog bump group.
 # catalog-bump.yml runs this once per group that `catalog_bump.py update --groups-dir` wrote.
 # Needs BUMP_BRANCH, GROUP_DIR, APP_SLUG, REPO_FULL_NAME and GH_TOKEN.
 # CATALOG and SOURCES name the package's manifest and its tracking file.
@@ -145,6 +145,23 @@ print(json.dumps(payload))
   printf '%s\n' "${new_oid}"
 }
 
+# Call this only after verify_bot_owned_tip accepted ${remote_oid}. The lease refuses if the branch moved since.
+remove_bump_branch() {
+  local close_note="$1"
+  git push --force-with-lease="refs/heads/${BUMP_BRANCH}:${remote_oid}" origin ":refs/heads/${BUMP_BRANCH}"
+  if [[ -z "${pr}" ]]; then
+    return 0
+  fi
+  local pr_state
+  pr_state="$(gh pr view "${pr}" --json state --jq .state)"
+  case "${pr_state}" in
+    OPEN) gh pr close "${pr}" --comment "${close_note}" ;;
+    CLOSED) gh pr comment "${pr}" --body "${close_note}" ;;
+    MERGED) echo "PR #${pr} was already merged; leaving without comment." ;;
+    *) echo "PR #${pr} in unexpected state ${pr_state}; leaving without comment." ;;
+  esac
+}
+
 if git diff --quiet -- "${CATALOG}"; then
   close_note="Nothing left to bump here: main matches upstream, or the change moved to another bump pull request."
   echo "Catalog pins unchanged."
@@ -154,14 +171,7 @@ if git diff --quiet -- "${CATALOG}"; then
     echo "Refusing to close ${BUMP_BRANCH} PR #${pr}: branch tip lacks verified bot-only provenance." >&2
     exit 1
   fi
-  git push --force-with-lease="refs/heads/${BUMP_BRANCH}:${remote_oid}" origin ":refs/heads/${BUMP_BRANCH}"
-  pr_state="$(gh pr view "${pr}" --json state --jq .state)"
-  case "${pr_state}" in
-    OPEN) gh pr close "${pr}" --comment "${close_note}" ;;
-    CLOSED) gh pr comment "${pr}" --body "${close_note}" ;;
-    MERGED) echo "PR #${pr} was already merged; leaving without comment." ;;
-    *) echo "PR #${pr} in unexpected state ${pr_state}; leaving without comment." ;;
-  esac
+  remove_bump_branch "${close_note}"
   exit 0
 fi
 
@@ -208,18 +218,33 @@ if [[ -n "${pr}" && "${auto_merge}" != "true" ]]; then
   esac
 fi
 
-committed=true
 if [[ "${has_remote}" == "true" ]]; then
   # Apply only this group's bump to the commit where the branch started. Copying
   # newer pins of other plugins from main would conflict once those move again.
   merge_base="$(git merge-base HEAD "${remote_oid}")"
   git show "${merge_base}:${CATALOG}" > "${GROUP_DIR}/branch-base.yml"
   git show "HEAD:${CATALOG}" > "${GROUP_DIR}/main.yml"
-  if ! git merge-file -p "${GROUP_DIR}/branch-base.yml" "${GROUP_DIR}/main.yml" "${GROUP_DIR}/apm.yml" \
-    > "${GROUP_DIR}/branch.yml"; then
-    echo "::error::${BUMP_BRANCH} started too far behind main and would conflict. Close its pull request and delete the branch; the next run opens a new one." >&2
+  conflicts=0
+  git merge-file -p "${GROUP_DIR}/branch-base.yml" "${GROUP_DIR}/main.yml" "${GROUP_DIR}/apm.yml" \
+    > "${GROUP_DIR}/branch.yml" || conflicts=$?
+  if [[ "${conflicts}" -gt 127 ]]; then
+    echo "::error::${BUMP_BRANCH}: git merge-file failed (${conflicts})." >&2
     exit 1
   fi
+  if [[ "${conflicts}" -gt 0 ]]; then
+    # Main changed the same pin, so the branch would conflict. Start again from main.
+    echo "Replacing ${BUMP_BRANCH} (${remote_oid}): main changed the same pin since it started."
+    remove_bump_branch "Main changed the same pin since this branch started. The same job opens a new pull request from the current main."
+    if [[ -n "${pr}" ]]; then
+      printf '\nReplaces #%s, which no longer merged into main.\n' "${pr}" >> "${GROUP_DIR}/body.md"
+    fi
+    pr=""
+    has_remote=false
+  fi
+fi
+
+committed=true
+if [[ "${has_remote}" == "true" ]]; then
   cp "${GROUP_DIR}/branch.yml" "${CATALOG}"
   if git show "refs/remotes/origin/${BUMP_BRANCH}:${CATALOG}" | cmp -s - "${CATALOG}"; then
     expected_head="${remote_oid}"

@@ -104,8 +104,8 @@ a pull request on to newer upstream commits. To let in exactly what was read,
 run `python3 scripts/catalog_bump.py pin <plugin> <old-sha> <new-sha>` and ship
 the changed pin; it refuses if `<old-sha>` is not the current pin. A plugin that is one folder of a larger repository gets no
 bump while that folder stays the same. The comment line above each pin lets these pull requests
-merge independently. If one falls too far behind `main` to be refreshed, the
-job fails and says which branch to delete.
+merge independently. If `main` changes the same pin while one is open, the job
+replaces it by a new one, as long as the branch holds only the job's own commits.
 [`release.yml`](.github/workflows/release.yml) cuts semver tags through
 `semantic-release` only when catalog commits land (`chore:` commits such as
 `sync.yml` produce no release).
