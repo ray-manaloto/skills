@@ -92,38 +92,54 @@ Per-plugin tracking modes live in [`catalog-sources.toml`](catalog-sources.toml)
 [`scripts/catalog_bump.py`](scripts/catalog_bump.py) (with a fail-closed diff
 guard and anti-downgrade check). The guard also stops every changed text,
 because it cannot judge what a text tells an agent to do. Only files in
-`.github/traffic/` pass, as long as they gain no new word. If nothing else stops a bump, an
+`.github/traffic/` pass, as long as they gain no new word. A setting in a
+skill's header that the guard doesn't know stops a bump only if the header is
+new or changed; tools lists, hooks and MCP servers there always do. If a bump
+changes nothing but plain text and version numbers, an
 [AI reader](#the-ai-reader) can lift that. Bumps that pass the guard share the pull request on
 `catalog/auto`, which merges by itself. Every other plugin gets its own pull
 request on `catalog/review-<plugin>` with the label `ready-for-agent`
-and waits for a yes. A plugin that is one folder of a larger repository gets no
+and waits for a yes, which is the merge of that pull request. The job moves such
+a pull request on to newer upstream commits. To let in exactly what was read,
+run `python3 scripts/catalog_bump.py pin <plugin> <old-sha> <new-sha>` and ship
+the changed pin; it refuses if `<old-sha>` is not the current pin. A plugin that is one folder of a larger repository gets no
 bump while that folder stays the same. The comment line above each pin lets these pull requests
-merge independently. If one falls too far behind `main` to be refreshed, the
-job fails and says which branch to delete.
+merge independently. If `main` changes the same pin while one is open, the job
+replaces it by a new one, as long as the branch holds only the job's own commits.
 [`release.yml`](.github/workflows/release.yml) cuts semver tags through
 `semantic-release` only when catalog commits land (`chore:` commits such as
 `sync.yml` produce no release).
 
 ### The AI reader
 
-[`scripts/read_texts.py`](scripts/read_texts.py) asks Claude whether a changed
-text may be installed without a person reading it. It runs in a job of its own
-that has no tools for the model, no write access and no stored key. The prompt,
-the answer's schema and the checks are in
-[`scripts/text_verdicts.py`](scripts/text_verdicts.py).
+An AI decides whether a changed text may be installed without a person reading
+it. The prompt, the answer's schema and the checks are in
+[`scripts/text_verdicts.py`](scripts/text_verdicts.py). There are two readers,
+and one clean verdict is enough:
 
-- It only sees bumps that the guard stopped for unread text and nothing else.
-  Hooks, scripts, manifests and the like always wait for a person.
+- [`scripts/read_with_codex.py`](scripts/read_with_codex.py) runs on pc and asks
+  Codex. The hourly timer of dotfiles-v2 sends the answers along with its event.
+  The workflow builds the same requests itself, so an answer to anything else
+  has no effect.
+- [`scripts/read_texts.py`](scripts/read_texts.py) asks Claude about what is left,
+  in a job of its own that has no tools for the model, no write access and no
+  stored key.
+
+What they may clear:
+
+- Only bumps that change nothing but plain text and version numbers. Hooks,
+  scripts, headers, other changes to a manifest and the like always wait for a
+  person.
 - A verdict counts only for the exact same plugin, commits and text.
 - Anything but a complete "harmless" means that the bump waits: an error, a
   timeout, no credit, invisible characters, or texts over 300,000 characters.
 - What it objects to is quoted in the pull request.
 
-It signs in with Workload Identity Federation and needs four repository
+`read_texts.py` signs in with Workload Identity Federation and needs four repository
 variables with IDs from the Claude Console: `ANTHROPIC_FEDERATION_RULE_ID`,
 `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID` and
 `ANTHROPIC_WORKSPACE_ID`. The federation rule must accept this repository's
-`refs/heads/main` only. Without the variables every changed text waits. No reader
+`refs/heads/main` only. Without the variables, only the answers from pc count. No reader
 catches everything, so this lowers the risk of an unread text but does not
 remove it.
 

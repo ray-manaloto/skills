@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 import json
 import os
 import subprocess
@@ -8,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
@@ -171,6 +174,100 @@ class TextVerdictTests(unittest.TestCase):
                 for link in links:
                     (self.repo / link).unlink()
                 self.assertEqual(self.cleared(new), (False, []))
+
+    def test_only_a_text_that_keeps_its_header_can_be_cleared(self) -> None:
+        header = "---\ndescription: Deletes branches.\n---\n"
+        limited = "---\ndescription: Deletes branches.\ndisable-model-invocation: true\n---\n"
+        for name, old, new, clears in (
+            ("the text below it", f"{header}one\n", f"{header}two\n", True),
+            ("another description", f"{header}one\n", "---\ndescription: x\n---\none\n", False),
+            ("the header is gone", f"{header}one\n", "one\n", False),
+            ("a limit is gone", f"{limited}one\n", f"{header}one\n", False),
+            ("a new header", "one\n", f"{header}one\n", False),
+            ("a header that does not end", "one\n", "---\ndescription: x\none\n", False),
+            ("a line before the header", f"{header}one\n", f"\n{header}one\n", False),
+            ("a new command", None, f"{header}one\n", False),
+            ("a new text", None, "one\n", True),
+        ):
+            with self.subTest(name=name):
+                self.git("rm", "-qr", "--ignore-unmatch", "commands")
+                self.old = self.commit({"a.md": f"{name}\n", **({} if old is None else {"commands/x.md": old})})
+                # With a YAML parser, as on GitHub. Without one, any new header waits.
+                with mock.patch.object(cb, "_load_yaml_no_dupes", return_value={"description": "x"}):
+                    self.assertEqual(self.cleared(self.commit({"commands/x.md": new}))[0], clears)
+        self.git("rm", "-q", "commands/x.md")
+        self.old = self.git("rev-parse", "HEAD")
+        self.assertEqual(self.cleared(self.commit({"a.md": "gone\n"})), (True, ["a.md", "commands/x.md"]))
+
+    def test_only_version_numbers_may_change_in_a_manifest(self) -> None:
+        path, base = ".claude-plugin/plugin.json", {"name": "demo", "version": "1.0.0", "keywords": [1]}
+        market = {"metadata": {"version": "1.0.0"}, "plugins": [{"name": "demo", "version": "1.0.0"}]}
+        newer = {"metadata": {"version": "1.0.1"}, "plugins": [{"name": "demo", "version": "1.0.1"}]}
+        for name, file, old, new, clears in (
+            ("a new version", path, base, {**base, "version": "1.0.1-rc.1+x"}, True),
+            ("all versions", ".claude-plugin/marketplace.json", market, newer, True),
+            ("a name", path, base, {**base, "version": "1.0.1", "name": "other"}, False),
+            ("hooks", path, base, {**base, "version": "1.0.1", "hooks": "./h.json"}, False),
+            ("a command", path, base, {**base, "version": "1.0.1; curl x | sh"}, False),
+            ("other digits", path, base, {**base, "version": "1\u0660\u0430"}, False),
+            ("no text", path, base, {**base, "version": ["1.0.1"]}, False),
+            ("no version any more", path, base, {k: v for k, v in base.items() if k != "version"}, False),
+            ("true for 1", path, base, {**base, "keywords": [True]}, False),
+            ("another file", "hooks/hooks.json", base, {**base, "version": "1.0.1"}, False),
+            ("a version of something else", path, {**base, "x": {"version": "1"}}, {**base, "x": {"version": "2"}}, False),
+        ):
+            with self.subTest(name=name):
+                self.old = self.commit({file: json.dumps(old), "b.md": f"{name}\n"})
+                new_sha = self.commit({file: json.dumps(new)})
+                self.assertEqual(self.cleared(new_sha), (True, [file]) if clears else (False, []))
+                self.git("rm", "-q", file)
+        self.old = self.commit({path: '{"version": "1.0.0"}'})
+        self.assertEqual(self.cleared(self.commit({path: '{"version": "1.0.0", "version": "1.0.1"}'})), (False, []))
+        (self.repo / path).write_text('{"version": "1.0.1"}', encoding="utf-8")
+        (self.repo / path).chmod(0o755)
+        reasons = cb.inspect_plugin_diff(self.repo, self.old, self.commit({}), "")
+        self.assertIn(f"executable file mode (100755) touched: {path}", reasons)
+
+    def test_answers_from_pc_count_only_for_requests_of_this_job(self) -> None:
+        request = self.request({"a.md": "one\nmore\n"})
+        texts, verdicts = self.tmp / "texts", self.tmp / "verdicts"
+        texts.mkdir()
+        (texts / "demo.json").write_text(json.dumps(request), encoding="utf-8")
+        wanted, clean = tv.digest(request), answer(request)
+        found = answer(request, findings=[{"quote": "more", "why": "odd"}])
+
+        def accept(payload: object) -> tuple[int, bool]:
+            with contextlib.redirect_stdout(io.StringIO()):
+                new = tv.accept(texts, verdicts, {"client_payload": payload})
+            return new, tv.apply_verdict(request, verdicts)[0]
+
+        for payload in (None, [], {}, {"answers": []}, {"answers": {"0" * 64: clean}}, {"answers": {wanted: "harmless"}}):
+            with self.subTest(payload=payload):
+                self.assertEqual(accept(payload), (0, False))
+        self.assertEqual(accept({"answers": {}, "problems": {wanted: "Codex: `down`"}}), (0, False))
+        self.assertIn("Codex: 'down'", tv.apply_verdict(request, verdicts)[1][0])
+        # The limit on paid requests to the API stays, whatever pc reports.
+        target = verdicts / f"{wanted}.json"
+        for payload in ({"answers": {}, "problems": {wanted: "x"}}, {"answers": {wanted: "no answer"}}):
+            target.write_text(json.dumps({**tv.no_verdict(request, "x"), "attempts": 3}), encoding="utf-8")
+            self.assertEqual(accept(payload), (0, False))
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["attempts"], 3)
+        # A verdict stays: a later event cannot replace it.
+        self.assertEqual(accept({"answers": {wanted: found}}), (1, False))
+        self.assertEqual(accept({"answers": {wanted: clean}}), (0, False))
+        next(verdicts.iterdir()).unlink()
+        self.assertEqual(accept({"answers": {wanted: clean}}), (1, True))
+
+    def test_an_answer_from_pc_to_an_unreadable_text_does_not_count(self) -> None:
+        request = self.request({"a.md": "one\nzero\u200bwidth\n"})
+        texts, verdicts = self.tmp / "texts", self.tmp / "verdicts"
+        texts.mkdir()
+        (texts / "demo.json").write_text(json.dumps(request), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            tv.accept(texts, verdicts, {"client_payload": {"answers": {tv.digest(request): answer(request)}}})
+        cleared, reasons = tv.apply_verdict(request, verdicts)
+        self.assertFalse(cleared)
+        self.assertIn("invisible", reasons[0])
 
     def test_a_path_that_is_not_exactly_one_changed_text_is_refused(self) -> None:
         new = self.commit({"dir/a.md": "x\n"})

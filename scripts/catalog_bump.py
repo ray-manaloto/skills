@@ -9,9 +9,8 @@ Commands:
           strictly as an informational cross-check.
 
 Standard library by default (uses PyYAML when installed and/or `apm` for YAML
-validation). Upstream git fetches are anonymous over HTTPS; optional GH_TOKEN
-or GITHUB_TOKEN is sent only to api.github.com for release lookups and is never
-printed or logged.
+validation). Everything from upstream is read anonymously over HTTPS, without a
+token and without GitHub's API.
 """
 
 from __future__ import annotations
@@ -19,6 +18,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import fnmatch
+import http.client
 import itertools
 import json
 import os
@@ -32,6 +32,7 @@ import tempfile
 import tomllib
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -106,8 +107,8 @@ ALLOWED_FRONTMATTER_KEYS = frozenset(
     {"name", "description", "license", "metadata", "compatibility"}
 )
 # Capability-bearing keys refused anywhere inside an allowed frontmatter value
-# (for example `metadata.allowed-tools`). Compared lowercased without `-`, `_`
-# or whitespace.
+# (for example `metadata.allowed-tools`), and at the top of an unchanged skill
+# header. Compared lowercased without `-`, `_` or whitespace.
 NESTED_CAPABILITY_KEYS = frozenset(
     {
         "allowedtools",
@@ -207,6 +208,9 @@ ALLOWED_DIFF_STATES = frozenset(
     }
 )
 SPECIAL_GIT_MODES = frozenset({"120000", "160000"})
+SKILL_HEADER_RE = re.compile(rb"\A---[ \t]*\r?\n.*?^---[ \t]*(?:\r?\n|\Z)", re.DOTALL | re.MULTILINE)
+VERSIONED_MANIFESTS = frozenset({"plugin.json", "marketplace.json", "gemini-extension.json", "package.json"})
+VERSION_NUMBER_RE = re.compile(r"v?\d[\w.+-]{0,60}", re.ASCII)
 FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z_][\w-]*):(?:\s*(.*))?$")
 FORBIDDEN_FRONTMATTER_KEY_RE = re.compile(
     r"^[ \t]*(hooks|mcpservers|mcp_servers|mcp-servers|permissionmode)[ \t]*:",
@@ -689,30 +693,34 @@ def classify_commit_title(old_names: set[str], new_names: set[str], bumped_count
     return ""
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args: object) -> None:
+        return None
+
+
 def _github_latest_release_tag(repo: str) -> str:
-    url = f"https://api.github.com/repos/{repo}/releases/latest"
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "ray-manaloto-skills-catalog-bump",
-    }
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(url, headers=headers)
+    """Return the tag that GitHub's page for the latest release leads to.
+
+    It is the release that the API calls the latest. The API allows 60 requests an hour without a token, and the
+    release feed does not say which entry counts: in jdx/mise, other packages come first.
+    """
+    page = f"https://github.com/{repo}/releases"
+    request = urllib.request.Request(
+        f"{page}/latest", method="HEAD", headers={"User-Agent": "ray-manaloto-skills-catalog-bump"}
+    )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=30) as response:
+            status, target = response.status, ""
     except urllib.error.HTTPError as exc:
-        raise CatalogError(
-            f"{repo}: GitHub Releases API returned HTTP {exc.code} for releases/latest"
-        ) from None
-    except urllib.error.URLError as exc:
-        raise CatalogError(f"{repo}: GitHub Releases API request failed: {exc.reason}") from None
-    tag_name = payload.get("tag_name") if isinstance(payload, dict) else None
-    if not isinstance(tag_name, str) or not tag_name.strip():
-        raise CatalogError(f"{repo}: releases/latest response missing tag_name")
-    return tag_name.strip()
+        status, target = exc.code, exc.headers.get("Location") or ""
+        exc.close()
+    except (OSError, http.client.HTTPException) as exc:
+        raise CatalogError(f"{repo}: the page of the latest release cannot be read: {type(exc).__name__}") from None
+    found = re.fullmatch(rf"(?i:{re.escape(page)})/tag/([!-~]+)", target)
+    tag = urllib.parse.unquote(found[1]) if status == 302 and found else ""
+    if not tag or not tag.isprintable() or " " in tag:
+        raise CatalogError(f"{repo}: the page of the latest release leads to no release (HTTP {status})")
+    return tag
 
 
 def resolve_plugin_ref(source: PluginSource) -> tuple[str, str]:
@@ -911,7 +919,16 @@ MAX_REASONS_PER_PLUGIN = 50
 MAX_SUMMARY_CHARS = 50_000
 
 
-def _validate_yaml_subset_syntax(lines: list[str], path: str, *, require_mapping: bool) -> str | None:
+def _is_allowed_header_key(key: str, header_unchanged: bool) -> bool:
+    """Return True for an allow-listed key, and in an unchanged header for any key not known to grant something."""
+    if key.lower() in ALLOWED_FRONTMATTER_KEYS:
+        return True
+    return header_unchanged and re.sub(r"[-_\s]", "", key.lower()) not in NESTED_CAPABILITY_KEYS
+
+
+def _validate_yaml_subset_syntax(
+    lines: list[str], path: str, *, require_mapping: bool, header_unchanged: bool = False
+) -> str | None:
     """Fail-closed syntax check for YAML frontmatter / reference YAML without PyYAML."""
     flow_stack: list[str] = []
     in_single = False
@@ -1002,7 +1019,7 @@ def _validate_yaml_subset_syntax(lines: list[str], path: str, *, require_mapping
                 if key.lower() in seen_top_keys:
                     return f"{path}: duplicate YAML frontmatter key {key!r}"
                 seen_top_keys.add(key.lower())
-                if key.lower() not in ALLOWED_FRONTMATTER_KEYS:
+                if not _is_allowed_header_key(key, header_unchanged):
                     return f"{path}: YAML frontmatter key {key!r} is outside auto-merge allowlist"
                 val = (key_match.group(2) or "").strip()
                 if re.match(r"^[|>][+-]?\d*$", val):
@@ -1130,6 +1147,8 @@ def _check_frontmatter(
     path: str,
     *,
     require_frontmatter: bool,
+    header_unchanged: bool = False,
+    same_header: bool = False,
 ) -> str | None:
     # Reject bare CR or YAML 1.1 line separators anywhere before splitting so
     # alternate parsers cannot split a line into a hidden frontmatter block.
@@ -1159,6 +1178,9 @@ def _check_frontmatter(
     closing_idx: int | None = None
     for idx in range(start_idx + 1, len(lines)):
         line = lines[idx]
+        if require_frontmatter and line.rstrip(" \t") == "...":
+            # Claude Code reads on to the next `---`, so a tools list could follow here.
+            return f"{path}: frontmatter delimiter '...' in SKILL.md"
         if line.rstrip(" \t") in ("---", "..."):
             closing_idx = idx
             break
@@ -1170,7 +1192,9 @@ def _check_frontmatter(
     fm_lines = lines[start_idx + 1 : closing_idx]
     fm_text = "\n".join(fm_lines)
     # Run the strict syntax + allowlist check first (preserves forbidden-key messages).
-    subset_err = _validate_yaml_subset_syntax(fm_lines, path, require_mapping=True)
+    subset_err = _validate_yaml_subset_syntax(
+        fm_lines, path, require_mapping=True, header_unchanged=header_unchanged
+    )
     if subset_err:
         return subset_err
     # Require full YAML parsing (PyYAML) before approving auto-merge.
@@ -1178,12 +1202,14 @@ def _check_frontmatter(
         parsed = _load_yaml_no_dupes(fm_text, path)
     except CatalogError as exc:
         return str(exc)
+    if parsed is None and same_header:
+        return None  # The change is in the text below, which the reader on a machine without PyYAML must see, too.
     if parsed is None:
         return f"{path}: full YAML parser (PyYAML) unavailable; cannot approve for auto-merge"
     if not isinstance(parsed, dict):
         return f"{path}: YAML frontmatter root is not a mapping"
     for key in parsed:
-        if not isinstance(key, str) or key.lower() not in ALLOWED_FRONTMATTER_KEYS:
+        if not isinstance(key, str) or not _is_allowed_header_key(key, header_unchanged):
             return f"{path}: YAML frontmatter key {key!r} is outside auto-merge allowlist"
     seen_containers: set[int] = {id(parsed)}
     for key, value in parsed.items():
@@ -1240,6 +1266,63 @@ def _check_plain_text_blob(
     return reasons
 
 
+def _has_same_header(repo_dir: Path, old_sha: str, new_sha: str, path: str) -> bool:
+    """Return True if a file starts with the same header at both commits.
+
+    Compares the exact bytes: to a parser, `1` can equal `true`, and other line
+    endings can hide the header from another one.
+    """
+    old, new = (SKILL_HEADER_RE.match(_read_git_blob(repo_dir, sha, path)) for sha in (old_sha, new_sha))
+    return bool(old and new) and old[0] == new[0]
+
+
+def _header(raw: bytes) -> bytes:
+    """Return the header of a text with all that comes before it, or all of the text if the header does not end."""
+    text = raw.lstrip(b"\xef\xbb\xbf \t\r\n")
+    if not text.startswith(b"---"):
+        return b""
+    found = SKILL_HEADER_RE.match(text)
+    return raw[: len(raw) - len(text) + found.end()] if found else raw
+
+
+def _changes_header(repo_dir: Path, old_sha: str, new_sha: str, entry: DiffEntry) -> bool:
+    """Return True if a text gets a new header, another one, or loses its own.
+
+    A header holds settings, not text. Without it, a command can lose a limit such as "only the user may start this".
+    """
+    if entry.status == "D":
+        return False
+    old = b"" if entry.status == "A" else _header(_read_git_blob(repo_dir, old_sha, entry.path))
+    return old != _header(_read_git_blob(repo_dir, new_sha, entry.path))
+
+
+def _only_version_changed(repo_dir: Path, old_sha: str, new_sha: str, entry: DiffEntry) -> bool:
+    """Return True if nothing but plain version numbers changed in a manifest."""
+    if (entry.status, entry.old_mode, entry.new_mode) != ("M", "100644", "100644"):
+        return False
+    if posixpath.basename(entry.path).lower() not in VERSIONED_MANIFESTS:
+        return False
+
+    def without_version(obj: object) -> object:
+        if not isinstance(obj, dict) or not isinstance(obj.get("version"), str) or not VERSION_NUMBER_RE.fullmatch(obj["version"]):
+            return obj
+        return {**obj, "version": ""}
+
+    texts = []
+    for commit in (old_sha, new_sha):
+        try:
+            obj = without_version(_load_json_no_dupes(_read_git_blob(repo_dir, commit, entry.path), entry.path))
+        except (CatalogError, ValueError, RecursionError):
+            return False
+        if isinstance(obj, dict):
+            if "metadata" in obj:
+                obj["metadata"] = without_version(obj["metadata"])
+            if isinstance(obj.get("plugins"), list):
+                obj["plugins"] = [without_version(plugin) for plugin in obj["plugins"]]
+        texts.append(json.dumps(obj))
+    return texts[0] == texts[1]
+
+
 def _check_markdown_frontmatter_change(
     repo_dir: Path,
     old_sha: str,
@@ -1254,6 +1337,11 @@ def _check_markdown_frontmatter_change(
         checks.append(("old", old_sha))
     if entry.status != "D":
         checks.append(("new", new_sha))
+    # A setting that this guard doesn't know is no reason to wait while a skill's header stays the same (D430-1).
+    header_unchanged = (
+        require_frontmatter and entry.status == "M" and _has_same_header(repo_dir, old_sha, new_sha, entry.path)
+    )
+    same_header = entry.status == "M" and not _changes_header(repo_dir, old_sha, new_sha, entry)
     for label, commit in checks:
         try:
             text = _read_git_blob(repo_dir, commit, entry.path).decode("utf-8")
@@ -1261,7 +1349,11 @@ def _check_markdown_frontmatter_change(
             reasons.append(f"{entry.path} ({label}): unreadable ({exc})")
             continue
         issue = _check_frontmatter(
-            text, f"{entry.path} ({label})", require_frontmatter=require_frontmatter
+            text,
+            f"{entry.path} ({label})",
+            require_frontmatter=require_frontmatter,
+            header_unchanged=header_unchanged,
+            same_header=same_header,
         )
         if issue:
             reasons.append(issue)
@@ -1808,6 +1900,10 @@ def evaluate_diff_entries(
             (unread if is_text else counters).append(entry.path)
             continue
 
+        if not entry_reasons and _only_version_changed(repo_dir, old_sha, new_sha, entry):
+            unread.append(entry.path)
+            continue
+
         is_exec_new = entry.new_mode == "100755"
         if is_exec_new:
             entry_reasons.append(f"executable file mode (100755) touched: {entry.path}")
@@ -1859,6 +1955,8 @@ def evaluate_diff_entries(
             parent_dirs_lower = {p.lower() for p in parts[:-1]}
             if lower_base.endswith(".md"):
                 allowlisted = True
+                if _changes_header(repo_dir, old_sha, new_sha, entry):
+                    entry_reasons.append(f"the header with the settings is new, changed or gone: {entry.path}")
                 entry_reasons.extend(
                     _check_plain_text_blob(
                         repo_dir, old_sha, new_sha, entry, check_shell_injection=True
@@ -2474,6 +2572,36 @@ def cmd_local_skills(apm_file: Path) -> None:
         print(skill)
 
 
+def cmd_pin(apm_file: Path, sources_file: Path, name: str, old_sha: str, new_sha: str) -> None:
+    """Move one pin from exactly `old_sha` to exactly `new_sha`, the two commits that somebody compared."""
+    original_text = apm_file.read_text(encoding="utf-8")
+    matched = match_catalog_entries(load_catalog_sources(sources_file), parse_apm_yml(original_text))
+    found = [(source, entry) for source, entry in matched if source.name == name]
+    if not found:
+        raise CatalogError(f"no plugin {name!r} in {sources_file}")
+    source, entry = found[0]
+    if entry.ref != old_sha:
+        raise CatalogError(f"{name} is pinned to {entry.ref}, so a comparison that starts at {old_sha} does not cover it")
+    if old_sha == new_sha or not SHA40_RE.match(new_sha):
+        raise CatalogError(f"{name}: not another full commit SHA: {new_sha!r}")
+    latest, label = resolve_plugin_ref(source)
+    with tempfile.TemporaryDirectory(prefix="catalog-bump-git-") as tmp:
+        repo_dir = _ensure_repo_commits({}, Path(tmp), source.repo, {old_sha, new_sha, latest})
+        if git("cat-file", "-t", new_sha, cwd=repo_dir).stdout.strip() != "commit":
+            raise CatalogError(f"{name}: {new_sha} is not a commit, perhaps an annotated tag")
+        if not is_ancestor_commit(repo_dir, old_sha, new_sha):
+            raise CatalogError(f"{name}: {new_sha} is not a descendant of the current pin")
+        if not is_ancestor_commit(repo_dir, new_sha, latest):
+            raise CatalogError(f"{name}: {new_sha} is not part of the tracked {source.track} {label}")
+        subpath_err = verify_subpath_exists(repo_dir, new_sha, source.path)
+        if subpath_err is not None:
+            raise CatalogError(f"{name}: {subpath_err}")
+    labels = {entry.ref_line_idx: label} if source.track == "tag" and new_sha == latest else {}
+    updated = rewrite_apm_yml_refs(original_text, {entry.ref_line_idx: (old_sha, new_sha)}, labels)
+    apm_file.write_text(updated, encoding="utf-8")
+    print(f"ok: {name} pinned, https://github.com/{source.repo}/compare/{old_sha}...{new_sha}")
+
+
 def write_groups(
     groups_dir: Path,
     original_text: str,
@@ -2728,6 +2856,13 @@ def main() -> int:
     local_skills = sub.add_parser("local-skills")
     local_skills.add_argument("--apm-file", type=Path, default=APM_FILE)
 
+    pin = sub.add_parser("pin", help="move one pin to exactly the commit that a person or their reader has compared")
+    pin.add_argument("name")
+    pin.add_argument("old_sha", help="must be the current pin")
+    pin.add_argument("new_sha")
+    pin.add_argument("--apm-file", type=Path, default=APM_FILE)
+    pin.add_argument("--sources-file", type=Path, default=CATALOG_SOURCES_FILE)
+
     update = sub.add_parser("update")
     update.add_argument("--apm-file", type=Path, default=APM_FILE)
     update.add_argument("--sources-file", type=Path, default=CATALOG_SOURCES_FILE)
@@ -2756,6 +2891,9 @@ def main() -> int:
             return 0
         if args.command == "local-skills":
             cmd_local_skills(args.apm_file)
+            return 0
+        if args.command == "pin":
+            cmd_pin(args.apm_file, args.sources_file, args.name, args.old_sha, args.new_sha)
             return 0
         return cmd_update(
             apm_file=args.apm_file,

@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import datetime
+import email
+import http.client
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.request
+import urllib.response
 from pathlib import Path
 from typing import ClassVar
 from unittest import mock
@@ -281,6 +286,56 @@ class CatalogParsingTests(unittest.TestCase):
             self.assertRaises(cb.CatalogError),
         ):
             cb.resolve_plugin_ref(source)
+
+    def test_the_latest_release_is_the_one_that_githubs_page_leads_to(self) -> None:
+        base = "https://github.com/o/demo/releases"
+        build = urllib.request.build_opener
+        for status, target, tag in (
+            (302, f"{base}/tag/v1.2.3", "v1.2.3"),
+            (302, "https://github.com/O/Demo/releases/tag/pkg%2Fv1%2B2", "pkg/v1+2"),
+            (302, base, None),  # there is no release
+            (302, f"{base}/tag/", None),
+            (302, f"{base}/tag/v1%0Ax", None),
+            (302, f"{base}/tag/v1%20x", None),
+            (302, "https://github.com/other/demo/releases/tag/v9", None),
+            (302, "https://evil.example/o/demo/releases/tag/v9", None),
+            (301, f"{base}/tag/v1.2.3", None),
+            (404, "", None),
+            (429, "", None),
+            (200, "", None),
+        ):
+            with self.subTest(status=status, target=target):
+                asked: list[urllib.request.Request] = []
+
+                class Answer(urllib.request.HTTPSHandler):
+                    def https_open(self, request, status=status, target=target, asked=asked):
+                        asked.append(request)
+                        headers = email.message_from_string(f"Location: {target}\n\n" if target else "\n")
+                        answer = urllib.response.addinfourl(io.BytesIO(), headers, request.full_url, status)
+                        answer.msg = "x"
+                        return answer
+
+                with (
+                    mock.patch.dict(os.environ, {"GH_TOKEN": "tok" + "-a"}),
+                    mock.patch.object(cb.urllib.request, "build_opener", lambda *more, a=Answer: build(a, *more)),
+                ):
+                    if tag:
+                        self.assertEqual(cb._github_latest_release_tag("o/demo"), tag)
+                    else:
+                        with self.assertRaises(cb.CatalogError):
+                            cb._github_latest_release_tag("o/demo")
+                # One request, no other host and no token.
+                self.assertEqual([request.full_url for request in asked], [f"{base}/latest"])
+                self.assertFalse(asked[0].has_header("Authorization"))
+
+    def test_a_broken_answer_about_a_release_is_an_error_of_that_plugin(self) -> None:
+        for error in (http.client.BadStatusLine("x"), http.client.IncompleteRead(b""), TimeoutError()):
+            with (
+                self.subTest(error=type(error).__name__),
+                mock.patch.object(urllib.request.HTTPSHandler, "https_open", side_effect=error),
+                self.assertRaises(cb.CatalogError),
+            ):
+                cb._github_latest_release_tag("o/demo")
 
     def test_run_apm_crosscheck_strips_tokens_and_catches_timeout(self) -> None:
         seen_envs: list[dict[str, str]] = []
@@ -817,6 +872,21 @@ class CatalogParsingTests(unittest.TestCase):
         )
 
 
+def _parse_header(text: str, _path: str) -> dict[str, object]:
+    """Stand in for PyYAML, which is not installed everywhere: flat keys and one nested level."""
+    parsed: dict[str, object] = {}
+    top = ""
+    for line in text.splitlines():
+        key, _, value = line.strip().partition(":")
+        if line.startswith(" "):
+            nested = parsed[top]
+            parsed[top] = {**(nested if isinstance(nested, dict) else {}), key: value.strip()}
+        else:
+            top = key
+            parsed[top] = value.strip()
+    return parsed
+
+
 def _without_unread_text(reasons: list[str]) -> list[str]:
     """The guard's reasons apart from "this text is unread", which every text change gets."""
     return [r for r in reasons if not r.startswith(cb.UNREAD_TEXT_REASON)]
@@ -882,9 +952,11 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
         ):
             self.assertEqual(_without_unread_text(cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")), [])
 
-        # Without PyYAML, frontmatter fails closed for auto-merge.
+        # Without PyYAML, only a header that stays the same is no reason to wait.
+        other = _commit(self.repo, {"skills/demo/SKILL.md": updated_skill.replace("name: demo", "name: demo2")}, "header")
         with mock.patch.object(cb, "_load_yaml_no_dupes", return_value=None):
-            reasons = cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")
+            self.assertEqual(_without_unread_text(cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")), [])
+            reasons = cb.inspect_plugin_diff(self.repo, new_sha, other, "")
             self.assertTrue(any("PyYAML" in r for r in reasons), reasons)
 
     @staticmethod
@@ -956,6 +1028,83 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
                 reasons = self._inspect(before, after)
                 expected = [f"{cb.UNREAD_TEXT_REASON}: {path}" for path in after] if waits else []
                 self.assertEqual(reasons, expected)
+
+    def test_unknown_setting_in_an_unchanged_skill_header(self) -> None:
+        def skill(setting: str, body: str = "# Demo\n") -> str:
+            return f"---\nname: demo\ndescription: Demo skill\n{setting}---\n\n{body}"
+
+        flag = "disable-model-invocation: true\n"
+        path = "skills/demo/SKILL.md"
+        nested = "x-extra:\n  allowed-tools: Bash\n"
+        dots = skill(flag).replace("true\n---", "true\n...")
+        crlf = skill(flag, "# Demo 2\n").replace("---\n\n#", "---\r\n\n#")
+        for label, before, after, waits in (
+            ("same header", {path: skill(flag)}, {path: skill(flag, "# Demo 2\n")}, False),
+            ("changed setting", {path: skill(flag)}, {path: skill(flag.replace("true", "false"))}, True),
+            ("equal to a parser", {path: skill(flag)}, {path: skill(flag.replace("true", "1"))}, True),
+            ("other known setting changed", {path: skill(flag)}, {path: skill(flag).replace("Demo skill", "D")}, True),
+            ("other line ending", {path: skill(flag)}, {path: crlf}, True),
+            ("new setting", {path: skill("")}, {path: skill(flag)}, True),
+            ("removed setting", {path: skill(flag)}, {path: skill("")}, True),
+            ("new file", {"README.md": "# r\n"}, {path: skill(flag)}, True),
+            ("unreadable header", {path: skill("x: [\n")}, {path: skill("x: [\n", "# Demo 2\n")}, True),
+            ("ends with dots", {path: dots}, {path: dots.replace("...\n", "...\nallowed-tools: Bash\n---\n")}, True),
+            ("header never ends", {path: "---\nx: 1\n"}, {path: "---\nx: 1\ny\n"}, True),
+            ("tools list", {path: skill("allowed-tools: Bash\n")}, {path: skill("allowed-tools: Bash\n", "2\n")}, True),
+            ("nested tools list", {path: skill(nested)}, {path: skill(nested, "2\n")}, True),
+            ("hooks", {path: skill("hooks: x\n")}, {path: skill("hooks: x\n", "2\n")}, True),
+            ("agent", {"agents/a.md": skill(flag)}, {"agents/a.md": skill(flag, "2\n")}, True),
+        ):
+            with self.subTest(label), mock.patch.object(cb, "_load_yaml_no_dupes", side_effect=_parse_header):
+                reasons = self._inspect(before, after)
+                self.assertEqual(bool(_without_unread_text(reasons)), waits, reasons)
+                self.assertIn(f"{cb.UNREAD_TEXT_REASON}: {next(iter(after))}", reasons)
+
+    def test_a_renamed_skill_with_an_unknown_setting_waits(self) -> None:
+        content = "---\nname: demo\ndescription: Demo skill\ncontext: fork\n---\n\n# Demo\n"
+        old = _commit(self.repo, {"skills/a/SKILL.md": content}, "old name")
+        _git(self.repo, "mv", "skills/a", "skills/b")
+        new = _commit(self.repo, {}, "new name")
+        with mock.patch.object(cb, "_load_yaml_no_dupes", side_effect=_parse_header):
+            reasons = cb.inspect_plugin_diff(self.repo, old, new, "")
+        self.assertTrue(any("skills/b/SKILL.md (new)" in r and "'context'" in r for r in reasons), reasons)
+
+    def test_pin_moves_to_exactly_the_compared_commit(self) -> None:
+        read = _commit(self.repo, {"README.md": "# read\n"}, "read")
+        latest = _commit(self.repo, {"README.md": "# newer\n"}, "newer")
+        _git(self.repo, "checkout", "-q", "-b", "side", self.base)
+        side = _commit(self.repo, {"README.md": "# side\n"}, "side")
+        _git(self.repo, "tag", "-a", "v-read", "-m", "tag", read)
+        tag_object = _git(self.repo, "rev-parse", "v-read")
+        with tempfile.TemporaryDirectory() as tmp:
+            apm_file, sources_file = Path(tmp) / "apm.yml", Path(tmp) / "sources.toml"
+            sources_file.write_text('[[plugin]]\nname = "demo"\nrepo = "owner/demo"\ntrack = "tag"\n', encoding="utf-8")
+            catalog = "name: demo\ndependencies:\n  apm:\n    - owner/demo#{} # v1\n"
+
+            def pin(old: str, new: str, name: str = "demo") -> str:
+                apm_file.write_text(catalog.format(self.base), encoding="utf-8")
+                with (
+                    mock.patch.object(cb, "resolve_plugin_ref", return_value=(latest, "v2")),
+                    mock.patch.object(cb, "_ensure_repo_commits", return_value=self.repo),
+                    mock.patch("sys.stdout"),
+                ):
+                    cb.cmd_pin(apm_file, sources_file, name, old, new)
+                return apm_file.read_text(encoding="utf-8")
+
+            self.assertEqual(pin(self.base, read), catalog.format(read).replace(" # v1", ""))
+            self.assertEqual(pin(self.base, latest), catalog.format(latest).replace("v1", "v2"))
+            for label, args, message in (
+                ("another current pin", (read, latest), "is pinned to"),
+                ("same commit", (self.base, self.base), "not another full commit"),
+                ("short commit", (self.base, read[:12]), "not another full commit"),
+                ("tag object", (self.base, tag_object), "is not a commit"),
+                ("not on the tracked ref", (self.base, side), "not part of the tracked"),
+                ("unknown plugin", (self.base, read, "other"), "no plugin"),
+            ):
+                with self.subTest(label):
+                    with self.assertRaisesRegex(cb.CatalogError, message):
+                        pin(*args)
+                    self.assertEqual(apm_file.read_text(encoding="utf-8"), catalog.format(self.base))
 
     def test_unread_text_is_listed_after_the_other_reasons(self) -> None:
         reasons = self._inspect({"README.md": "# r\n"}, {"README.md": "# r2\n", "scripts/run.sh": "id\n"})
@@ -1466,7 +1615,11 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
             "_load_yaml_no_dupes",
             return_value={"name": "a", "description": "helper"},
         ):
-            self.assertEqual(_without_unread_text(cb.inspect_plugin_diff(self.repo, self.base, new_sha, "")), [])
+            # Even a benign header waits while it is new, and not after that.
+            reasons = _without_unread_text(cb.inspect_plugin_diff(self.repo, self.base, new_sha, ""))
+            self.assertEqual(reasons, ["the header with the settings is new, changed or gone: agents/a.md"])
+            newer = _commit(self.repo, {"agents/a.md": "---\nname: a\ndescription: helper\n---\n\n# B\n"}, "text")
+            self.assertEqual(_without_unread_text(cb.inspect_plugin_diff(self.repo, new_sha, newer, "")), [])
 
     def test_blocks_extended_sensitive_filenames(self) -> None:
         for rel in (
@@ -1758,10 +1911,9 @@ class AncestorAndDiffGuardTests(unittest.TestCase):
         docs_edit = self._docs_only_edit()
         self.assertEqual(_without_unread_text(self._inspect_with_yaml(marker_base, docs_edit, "")), [])
 
-        # A missing YAML parser still holds auto-merge for the same docs-only edit.
+        # The headers did not change, so this does not need a YAML parser.
         with mock.patch.object(cb, "_load_yaml_no_dupes", return_value=None):
-            reasons = cb.inspect_plugin_diff(self.repo, marker_base, docs_edit, "")
-        self.assertTrue(any("PyYAML" in r for r in reasons), reasons)
+            self.assertEqual(_without_unread_text(cb.inspect_plugin_diff(self.repo, marker_base, docs_edit, "")), [])
 
         # A failed lookup still fails closed.
         reasons = cb.inspect_plugin_diff(self.repo, marker_base, "e" * 40, "")

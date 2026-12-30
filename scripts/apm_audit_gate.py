@@ -324,7 +324,8 @@ def run_gate(root: Path, catalog_dir: Path, targets: list[str]) -> int:
         return 1
 
     with tempfile.TemporaryDirectory(prefix="apm-audit-gate-") as tmp:
-        tmp_path = Path(tmp)
+        # On macOS the temp folder is behind a symlink. apm then writes links that its own audit calls drift.
+        tmp_path = Path(tmp).resolve()
         try:
             snap_catalog = _snapshot_catalog_repo(root, catalog_dir, tmp_path / "repo")
         except (OSError, ValueError) as exc:

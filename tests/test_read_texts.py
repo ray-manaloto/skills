@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import text_verdicts as tv
 
 REQUEST = {
-    "reader": tv.READER,
+    "prompt": tv.PROMPT_ID,
     "plugin": "demo",
     "repository": "o/demo",
     "old": "1" * 40,

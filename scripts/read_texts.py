@@ -31,17 +31,19 @@ SIGN_IN = (
     "ANTHROPIC_IDENTITY_TOKEN_FILE",
 )
 
+MODEL = "claude-opus-5-6"
+EFFORT = "high"
 MAX_ATTEMPTS = 3
 
 
 def ask(client: anthropic.Anthropic, request: dict) -> dict:
     try:
         with client.messages.stream(
-            model=tv.READER["model"],
+            model=MODEL,
             max_tokens=32_000,
             thinking={"type": "adaptive"},
             output_config={
-                "effort": tv.READER["effort"],
+                "effort": EFFORT,
                 "format": {"type": "json_schema", "schema": tv.ANSWER_SCHEMA},
             },
             system=tv.SYSTEM_PROMPT,
@@ -84,6 +86,8 @@ def main() -> int:
         if before["read"] or before["attempts"] >= MAX_ATTEMPTS:
             print(f"{request['plugin']}: {'already read' if before['read'] else 'no usable answer, not tried again'}")
             continue
+        if missing and target.exists():
+            continue  # keeps the reason that the reader on pc gave
         problem = tv.unreadable(request)
         if problem is None and missing:
             problem = "the sign-in to the API is not set up"
