@@ -23,6 +23,17 @@ local const hkGroup = picked["hk"] as Group
 local const tombiGroup = picked["tombi"] as Group
 
 local const gateSteps: Mapping<String, Step | Group> = new {
+  ["ai-pr-caller"] = new Step {
+    // Ghalint 008 only matches the action name. Verify the caller and its reviewed blob.
+    check =
+      #"""
+      echo 'D343 requires @main on line 29 of ai-pr.yml. This exception expires on 2027-12-31.'
+      test "$(date -u +%Y%m%d)" -le 20271231 &&
+        callers=$(git grep --no-index -lF 'ray-manaloto/dotfiles-v2/.github/workflows/ai-pr-agent.yml@' -- .github/workflows) &&
+        test "$callers" = .github/workflows/ai-pr.yml &&
+        test "$(git hash-object --no-filters .github/workflows/ai-pr.yml)" = cfe2b2ff3e4e6bbf65beab3a7a74f0620bcba605
+      """#
+  }
   ["betterleaks"] = (betterleaksStep) {
     exclude = (betterleaksStep.exclude ?? List()) + List("mise.lock")
   }
