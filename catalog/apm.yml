@@ -14,7 +14,7 @@ dependencies:
     # demolab
     - google-gemini/demolab#19edd061dae1c4d792928177b7b8a16f0de8e7b6
     # egm
-    - google/elephant-goldfish-model#b3f67f34b64fa86fee6fb5998915a2f1fb5cb496
+    - google/elephant-goldfish-model#74cb79cc3eaf0a0061aaeede6444529af1acfde0
     # gemini-skills
     - google-gemini/gemini-skills#f4f25e3c8b55af599231b0a00f97dfd56d031cb2
     # hyperresearch
