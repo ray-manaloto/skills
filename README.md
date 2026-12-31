@@ -196,6 +196,10 @@ To add or remove a skill, edit `sources.toml`, run
 `python3 scripts/skills.py update`, and open a pull request. Python 3.11 or
 later and Git are the only requirements.
 
+## New scripts
+
+Pushes are checked for new one-off scripts and copied code (hk step `script-reuse`). Use an existing tool or shared code instead; with a good reason, add `Reuse-Justification: <reason>` to the last paragraph of a commit message. Nobody has to approve it. To check before a push: `hk run pre-push --step script-reuse </dev/null`.
+
 ## Repository settings the workflows rely on
 
 - A GitHub App with contents and pull-request write, installed on this
