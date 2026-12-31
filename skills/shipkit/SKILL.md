@@ -8,7 +8,7 @@ description: >
 license: MIT
 metadata:
   author: ray-manaloto
-  version: "0.1.9"
+  version: "0.1.10"
 ---
 
 # shipkit
@@ -28,14 +28,16 @@ All commands accept `--json` for structured output.
 
 | Command | Purpose | Key Flags |
 |---|---|---|
-| `shipkit worktree new <slug>` | Create `<root>/<repo>/<slug>` (root from `--root`, `$SHIPKIT_WORKTREE_ROOT` or `.shipkit.toml` `[worktree] root`; else sibling `<repo>-<slug>`) on `wt/<slug>` with `PLAN_ID` | `--base <ref>`, `--issue <n>`, `--root <dir>` |
-| `shipkit worktree rm <slug>` | Remove the worktree git lists on `wt/<slug>` (any layout) and delete the branch | `--force`, `--force-live-tabs` |
-| `shipkit worktree audit` | Classify branches/worktrees (`--doctor` always exits 0) | `--repo <dir>`, `--base <ref>`, `--prune-merged`, `--doctor`, `--stale-days <d>` |
+| `shipkit worktree new <slug>` | Create `<root>/<repo>/<slug>` (root from `--root`, `$SHIPKIT_WORKTREE_ROOT` or `.shipkit.toml` `[worktree] root`; else sibling `<repo>-<slug>`) on `wt/<slug>` with a `PLAN_ID` that no saved plan has | `--base <ref>`, `--issue <n>`, `--root <dir>` |
+| `shipkit worktree rm <slug>` | Remove the worktree git lists on `wt/<slug>` (any layout), keep `.planning` (also with `--force`) and delete the branch | `--force`, `--force-live-tabs` |
+| `shipkit worktree audit` | Classify branches/worktrees, list stashes, show the age of uncommitted changes (`dirty_age_days`, missing = unknown). `--doctor` always exits 0 and reads neither | `--repo <dir>`, `--base <ref>`, `--prune-merged`, `--doctor`, `--stale-days <d>` |
 | `shipkit pr ship` | Local gates, push, open/view PR, event wait, bot sweep, READY line | `--title <t>`, `--body-file <f>`, `--skip-local-gates`, `--wait-timeout <d>`, `--max-waits <n>`, `--required <csv>`, `--allow-skipped`, `--allow-docs-only-skips <name>` (repeatable), `--base <ref>` |
-| `shipkit pr land` | Verify merge + `post-task-learn`, ff-pull base, `land:post`, keep `.planning`, remove worktree, `herdr tidy` | `--pr <n>`, `--skip-learn-check`, `--base <ref>`, `--force-live-tabs`, `--print-self-tab` |
+| `shipkit pr land` | Verify merge + `post-task-learn`, fast-forward base, `land:post`, keep `.planning`, remove worktree, `herdr tidy` | `--pr <n>`, `--skip-learn-check`, `--base <ref>`, `--force-live-tabs`, `--print-self-tab`, `--print-helper-env` |
 | `shipkit herdr tidy` | List or close finished Herdr agent tabs whose worktree is gone | `--apply`, `--cwd <dir>`, `--keep <csv>` |
 
 Self-land requires `betterleaks` on PATH to verify the Herdr handoff. Install `shipkit-land-gh` on the landing PATH. This executable accepts GitHub CLI arguments and obtains repository-scoped credentials at each call. The handoff worker needs access to the same executable.
+
+Landing processes inherit only an allowlist of environment variables, including `MISE_DATA_DIR`, `MISE_CONFIG_DIR`, `MISE_CACHE_DIR` and `MISE_STATE_DIR`. `shipkit pr land --print-helper-env` prints the allowed names, one per line. With `SHIPKIT_LOG=debug`, each landing process logs its redacted arguments (`NAME=<hidden>` for an assignment, `sh -c <hidden>` for a hook command) and its variable names to stderr, never values.
 
 To stop other agents with `--force-live-tabs`, install the user-global `roll:session` mise task. Shipkit records the live session ID of every named tab before it interrupts the first one.
 
@@ -48,8 +50,8 @@ the skipped job's head SHA, workflow run and attempt. It waits for that attempt 
 reads the log records labeled with the job and classifier step. Unfinished or inconsistent
 check-run, job and attempt snapshots stay pending. Shipkit retries these and
 unavailable logs until the wait expires. Missing or conflicting classifier
-output, other skips and neutral conclusions prevent READY. This flag takes precedence over
-`--allow-skipped` and `allow_skipped_checks`. By default, only success passes.
+output prevents READY. This flag switches off `--allow-skipped` and `allow_skipped_checks = true`.
+A name that is also in the `allow_skipped_checks` list still needs this proof.
 
 ## Exit Codes (`shipkit pr ship` and `shipkit pr land`)
 
@@ -65,12 +67,16 @@ output, other skips and neutral conclusions prevent READY. This flag takes prece
 
 `shipkit` detects the repository dynamically with `gh repo view` and derives the noreply
 merge author email from `gh api user` (unless overridden via `.shipkit.toml` or `--author-email`).
+A GitHub App installation token cannot read `gh api user`; there `shipkit` uses `git config user.email`
+when it is a GitHub noreply address, and otherwise refuses and names both overrides.
 
 When `repos/<owner>/<repo>/rules/branches/<base>` returns HTTP 403 (such as private repos on
 GitHub Free) or has no ruleset checks, `shipkit pr ship` falls back in order:
 
 1. `--required <csv>`, `PR_SHIP_REQUIRED` / `SHIPKIT_REQUIRED_CHECKS`, or `.shipkit.toml` `[ship] required_checks` (`repo-declared`).
-2. Every check run on the PR head commit must complete `success` with at least one check run (`head-check-runs`; `--allow-skipped` or `allow_skipped_checks = true` also accepts `skipped`/`neutral`).
+2. Every check run on the PR head commit must complete `success` with at least one check run (`head-check-runs`). If all of them so far are skips from the `allow_skipped_checks` list, it waits for a check that did something.
+
+Only `success` passes. `allow_skipped_checks = ["<exact name>"]` also accepts `skipped` and `neutral` for the named checks, `allow_skipped_checks = true` or `--allow-skipped` for all of them. A failed, cancelled or unfinished run is never excused, also not by a newer skipped run with the same name. A check can also be skipped because another one failed: fix that first, and add a name only when the repository expects the skip.
 
 `shipkit pr ship` prints which source was used and refuses upfront if a disabled workflow
 produces a required check.
@@ -83,7 +89,7 @@ Repos can declare hooks in `.shipkit.toml` or define local `mise` tasks (`pr:shi
 ```toml
 [ship]
 required_checks = ["Lint, Gates, and Tests"]
-allow_skipped_checks = false
+allow_skipped_checks = ["Repowise review"] # exact names, or true/false for all
 
 [hooks]
 ship_gates = "mise run -q pr:ship:gates"
@@ -99,6 +105,14 @@ root = "~/dev/worktrees" # optional; `--root` and `$SHIPKIT_WORKTREE_ROOT` take 
 - `[worktree] root` places new worktrees at `<root>/<repo>/<slug>` (see the README, "Worktree location"). Unset keeps the sibling `<repo>-<slug>` path; older sibling and `<repo>.worktrees/<slug>` worktrees stay recognised.
 - `land:post` runs in the fast-forwarded main checkout with `VIRTUAL_ENV`, `DOTFILES_DOCTOR_SCOPE`,
   `MISE_PROJECT_ROOT`, and `MISE_CONFIG_ROOT` unset (warn-only).
+  If the main checkout is on another branch, landing updates the local base ref directly,
+  skips this hook and saves the plans under `<git-common-dir>/.planning/`.
+  Landing, `worktree audit --prune-merged` and `worktree rm` (also with `--force`) save every plan folder and never
+  overwrite a saved one. When one differs,
+  when `.planning/` holds a loose entry other than `.active_plan` or an unchanged tracked file, or when `.planning` is
+  a link, they refuse, keep the worktree and name the entry. `worktree rm` refuses tracked loose files too: move them
+  into a plan folder or out of the worktree, commit that and run it again. `--force` lists the commits it gives up.
+  Local-only base commits still block landing.
 
 ## Shipping Protocol
 
