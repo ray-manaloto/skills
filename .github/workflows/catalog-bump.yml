@@ -72,7 +72,7 @@ jobs:
       - name: Install uv
         uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
         with:
-          version: 2026.12.22
+          version: 2026.12.23
           install_args: uv
           cache: false # Job can sign in to the API; do not restore cached tools.
       - name: Fetch the requests
@@ -148,7 +148,7 @@ jobs:
       - name: Install mise
         uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
         with:
-          version: 2026.12.22
+          version: 2026.12.23
           cache: false # Job holds the GitHub App token; do not restore cached tools.
 
       # Reuse the repository's existing GitHub App (same credentials as sync.yml).
