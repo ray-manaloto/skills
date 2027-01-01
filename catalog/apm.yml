@@ -22,7 +22,7 @@ dependencies:
     # last30days
     - mvanhorn/last30days-skill#d95277f2d684b4004383158cd71772e82dfd5cdb
     # mattpocock-skills
-    - mattpocock/skills#a4351dd7ce7ab86cc94a183efb05abaccbae2470
+    - mattpocock/skills#558baad362af1352fb24c7998d758ba15ed8d581
     # openai-developers-agents-sdk
     - openai/plugins/plugins/openai-developers/skills/agents-sdk#9eb71b6f05d57134d5f7ec35875f9e6bf0338eb4
     # openai-developers-build-chatgpt-app
