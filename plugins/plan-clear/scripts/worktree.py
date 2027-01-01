@@ -262,7 +262,7 @@ def apply(state, recheck):
     # The engine allows ten minutes for this call, including all preflight checks.
     # recheck() reads the plan, its saved facts and the hold file again: a
     # rollout can start during the slow remote lookup, so it runs right before
-    # each command that moves the branch.
+    # each branch move and even when the branch is already current.
     deadline = time.monotonic() + 480
     ref = "refs/heads/" + state["branch"]
     if publication(ref, deadline)[-1] != state["publication"]:
@@ -288,6 +288,10 @@ def apply(state, recheck):
         # Read-only status does not persist a changed stat cache for a clean file.
         git("update-index", "--refresh", deadline=deadline)
         recheck()
+        if git("symbolic-ref", "HEAD") != ref or git("rev-parse", "--verify", "HEAD") != state["head"]:
+            raise Refusal("worktree changed during index refresh")
         git("reset", "--keep", state["new"], deadline=deadline)
+    else:
+        recheck()
     if clean() != (ref, state["new"]):
         raise Refusal("could not verify the updated worktree")

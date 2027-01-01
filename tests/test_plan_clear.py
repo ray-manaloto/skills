@@ -79,6 +79,40 @@ class WorktreeTest(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD"), self.git("-C", self.source, "rev-parse", "HEAD"))
         self.assertEqual(worktree.preview()["action"], "current")
 
+    def test_current_rechecks_hold_and_plan_selection_after_remote_lookup(self):
+        worktree.apply(worktree.preview(), lambda: None)
+        state = worktree.preview()
+        self.assertEqual(state["action"], "current")
+        folder = Path(".planning/test")
+        folder.mkdir(parents=True)
+        task = folder / "task_plan.md"
+        task.write_text("Continue the plan\n")
+        (folder / ".attestation").write_text(hashlib.sha256(task.read_bytes()).hexdigest())
+        name = "clear-" + "a" * 32 + ".json"
+        receipt = {
+            "git": state,
+            "state": checkpoint.plan_state(folder)[0],
+            "name": name,
+            "sha": checkpoint.save(folder, name, {}),
+        }
+        remote_refs = worktree.remote_refs
+        for path, reason in (
+            (folder / "plan-clear.hold", "rollout hold"),
+            (folder.parent / ".active_plan", "active plan pointer"),
+        ):
+            def change_during_lookup(*args, path=path, **kwargs):
+                path.write_text("other\n")
+                return remote_refs(*args, **kwargs)
+
+            with (
+                self.subTest(path=path),
+                patch.object(worktree, "remote_refs", change_during_lookup),
+                self.assertRaisesRegex(worktree.Refusal, reason),
+            ):
+                checkpoint.handle({"mode": "apply", "receipt": receipt})
+            path.unlink()
+        self.assertEqual(checkpoint.handle({"mode": "apply", "receipt": receipt}), {})
+
     def test_slow_update_gives_git_time_to_release_locks(self):
         state = worktree.preview()
         launch = subprocess.Popen
@@ -209,6 +243,28 @@ class WorktreeTest(unittest.TestCase):
         worktree.apply(state, lambda: None)
         self.assertEqual(self.git("rev-parse", "HEAD"), state["new"])
         self.assertEqual(Path("base").read_text(), "new\n")
+
+    def test_rebase_keeps_a_commit_made_during_index_refresh(self):
+        if not self.has_replay_preview():
+            self.skipTest("needs Git replay preview")
+        self.commit(Path.cwd(), "mine", "local")
+        state = worktree.preview()
+        self.assertEqual(state["action"], "rebase")
+        original_git = worktree.git
+
+        def commit_during_refresh(*args, **kwargs):
+            result = original_git(*args, **kwargs)
+            if args == ("update-index", "--refresh"):
+                self.commit(Path.cwd(), "late", "concurrent work")
+            return result
+
+        with (
+            patch.object(worktree, "git", commit_during_refresh),
+            self.assertRaisesRegex(worktree.Refusal, "worktree changed"),
+        ):
+            worktree.apply(state, lambda: None)
+        self.assertEqual(self.git("rev-parse", "HEAD^"), state["head"])
+        self.assertEqual(self.git("show", "HEAD:late"), "concurrent work")
 
     def test_remote_inventory_can_take_longer_than_local_commands(self):
         self.commit(Path.cwd(), "mine", "local")
@@ -446,7 +502,9 @@ class WorktreeTest(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD"), state["head"])
         saved_path.write_bytes(saved_bytes)
 
-        if self.has_replay_preview():
+        with self.subTest(action="rebase"):
+            if not self.has_replay_preview():
+                self.skipTest("needs Git replay preview")
             folder, receipt = prepare_receipt(True)
             state = receipt["git"]
             self.assertEqual(state["action"], "rebase")

@@ -229,7 +229,7 @@ def handle(request):
         def recheck():
             # plan_state() also refuses while plan-clear.hold exists.
             if (
-                receipt["state"] != plan_state(folder)[0]
+                receipt["state"] != plan_state(selected())[0]
                 or hashlib.sha256(read(folder / receipt["name"])).hexdigest() != receipt["sha"]
             ):
                 raise Refusal("plan or saved facts changed before clear")

@@ -364,9 +364,11 @@ export const register: Register = (on, options) => {
         await compare($, c, e.reason, tokens, after)
         await checkpoint($, false)
       })
-    } else if (c?.phase === 'starting' && c.fresh === id && e.reason === 'answer') {
-      // The person's own turn can finish in the new conversation before or
-      // while seed stores 'waiting'. Its measurement is the growth baseline.
+    } else if (c && e.reason === 'answer' && (
+      (c.phase === 'starting' && c.fresh === id) || (c.phase === 'clearing' && id !== c.old)
+    )) {
+      // An answer can finish after the swap even if SessionStart never runs.
+      // Keep its measurement when seed or cancel records the new baseline.
       try {
         const tokens = (await $.session.usage()).context.tokens ?? 0
         if (tokens > 0) {
