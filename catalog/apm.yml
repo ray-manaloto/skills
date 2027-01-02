@@ -32,7 +32,7 @@ dependencies:
     # openai-developers-api-troubleshooting
     - openai/plugins/plugins/openai-developers/skills/openai-api-troubleshooting#9eb71b6f05d57134d5f7ec35875f9e6bf0338eb4
     - git: https://github.com/OthmanAdi/planning-with-files
-      ref: 9aad6a45c050258d7d90aee304f18338f073f45a
+      ref: 178e099a3c2116f28d5cfd48d4eb76c6a612634f
       targets: [claude]
     # plugin-dev
     - anthropics/claude-plugins-official/plugins/plugin-dev#c9308d8f85c0dd11919e9c9620743e5246980241
