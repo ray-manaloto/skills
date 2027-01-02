@@ -20,8 +20,9 @@ type Cycle = {
   receipt?: Receipt
   before?: Inventory
   tokens?: number
+  swapped?: string
   fresh?: string
-  answered?: number
+  answered?: { id: string, tokens: number }
   proof?: { state: Receipt['state'], asked: number, marker: string }
 }
 
@@ -176,7 +177,8 @@ async function recover($: EngineInterface, c: Cycle, why: string) {
 }
 
 async function rememberSwap($: EngineInterface, c: Cycle, id: string) {
-  await $.store.set(key(id), swapBaseline(c.answered))
+  const tokens = c.answered?.id === id ? c.answered.tokens : undefined
+  await $.store.set(key(id), swapBaseline(tokens))
   await $.store.set(key(c.old), c.tokens!)
 }
 
@@ -316,7 +318,8 @@ export const register: Register = (on, options) => {
   // still sees the swap, even when the clear waited in the idle queue.
   on('session.load', async ($, e, next) => {
     const c = cycle
-    if (c?.phase === 'queued' && !e.id && e.messages?.length === 0) {
+    const guarded = c?.phase === 'queued' && !e.id && e.messages?.length === 0
+    if (guarded) {
       try {
         await quiet($, c, true)
         await helper($, c.root, { mode: 'verify', receipt: c.receipt })
@@ -328,6 +331,7 @@ export const register: Register = (on, options) => {
     const expected = c?.fresh ?? c?.old
     const external = c && c.phase !== 'clearing' && c.phase !== 'recovering'
     const loaded = await next(e)
+    if (guarded && loaded.id && loaded.id !== c.old) c.swapped = loaded.id
     if (c && external && loaded.id && loaded.id !== expected) abandon($, c, 'session changed')
     return loaded
   }).catch(($, e, next) => next.called ? next(e) : { skip: 'plan-clear: swap guard failed' })
@@ -364,15 +368,15 @@ export const register: Register = (on, options) => {
         await compare($, c, e.reason, tokens, after)
         await checkpoint($, false)
       })
-    } else if (c && e.reason === 'answer' && (
-      (c.phase === 'starting' && c.fresh === id) || (c.phase === 'clearing' && id !== c.old)
+    } else if (c && e.reason === 'answer' && c.answered?.id !== id && (
+      (c.phase === 'starting' && c.fresh === id) || (c.phase === 'clearing' && c.swapped === id)
     )) {
-      // An answer can finish after the swap even if SessionStart never runs.
-      // Keep its measurement when seed or cancel records the new baseline.
+      // Only the guarded load identifies the new conversation before SessionStart.
+      // Keep its first answer when seed or cancel records the baseline.
       try {
         const tokens = (await $.session.usage()).context.tokens ?? 0
         if (tokens > 0) {
-          c.answered = tokens
+          c.answered = { id, tokens }
           await $.store.set(key(id), tokens)
         }
       } catch (err) { report($, describe(err), true) }
