@@ -14,6 +14,11 @@
       "name": "fleet-agents",
       "source": "./plugins/fleet-agents",
       "description": "Two subagents for a Claude lead: a Haiku scout that maps code and a Sonnet implementer that makes one specified change. Agents only: no hooks, MCP servers or credentials."
+    },
+    {
+      "name": "plan-clear",
+      "source": "./plugins/plan-clear",
+      "description": "Save the active plan's evidence, sync a clean unpublished Git branch and continue in the same Claude Code terminal after /clear."
     }
   ]
 }

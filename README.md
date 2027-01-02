@@ -1,6 +1,6 @@
 # skills
 
-A skills-only plugin marketplace for the ray-manaloto agents, modeled on [risu729/skills](https://github.com/ray-manaloto/skills) (MIT). It mirrors selected
+A plugin marketplace for the ray-manaloto agents, modeled on [risu729/skills](https://github.com/ray-manaloto/skills) (MIT). It mirrors selected
 upstream [Agent Skills](https://agentskills.io) without changing them, so one
 repository serves the same skills to every client and follows upstream
 updates.
@@ -33,6 +33,15 @@ hooks, MCP servers or credentials:
 
 Claude Code only: Codex and Antigravity read the `skills` plugin.
 
+## The plan-clear plugin
+
+[`plan-clear`](plugins/plan-clear) adds a manual Claude Code command to save
+the active plan's context, update a clean unpublished Git worktree, clear
+the conversation and continue from the plan. Install it separately in the
+intended Claude profile. Automatic clears are off by default. See the
+[setup, dry run and recovery instructions](plugins/plan-clear/README.md)
+before using it. The shared APM catalogs do not enable it.
+
 ## Licenses
 
 Everything under `skills/` stays under its upstream license and belongs to its
@@ -62,7 +71,7 @@ claude plugin install fleet-agents@ray-manaloto-skills
 Codex reads the same Claude-format marketplace (`codex plugin marketplace add ray-manaloto/skills`), and the
 Antigravity CLI installs it from the URL (`agy plugin install https://github.com/ray-manaloto/skills`).
 
-The plugin has no `version`, so clients follow the latest commit.
+The `skills` plugin has no `version`, so clients follow the latest commit.
 
 ## APM catalog
 
