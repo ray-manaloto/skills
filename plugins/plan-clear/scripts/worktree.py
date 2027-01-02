@@ -62,7 +62,6 @@ def clean():
     for marker in (
         "MERGE_HEAD",
         "MERGE_AUTOSTASH",
-        "REBASE_HEAD",
         "CHERRY_PICK_HEAD",
         "REVERT_HEAD",
         "rebase-merge",

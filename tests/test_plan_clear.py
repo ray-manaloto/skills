@@ -146,6 +146,32 @@ class WorktreeTest(unittest.TestCase):
         self.assertEqual(Path("mine").read_text(), "two\n")
         self.assertEqual(Path("base").read_text(), "new\n")
 
+    def stop_rebase(self, backend):
+        self.commit(Path.cwd(), "base", "mine\n")
+        self.git("fetch", "origin", "main")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git("rebase", f"--{backend}", "origin/main")
+        self.assertEqual(self.git("status", "--porcelain"), "UU base")
+
+    def test_clean_after_resolving_rebase_conflict(self):
+        for checkout in ("clone", "work"):
+            with self.subTest(checkout=checkout):
+                os.chdir(self.top / checkout)
+                branch = self.git("symbolic-ref", "HEAD")
+                self.stop_rebase("merge")
+                Path("base").write_text("resolved\n")
+                self.git("add", "--", "base")
+                self.git("-c", "core.editor=true", "rebase", "--continue")
+                self.assertEqual(worktree.clean(), (branch, self.git("rev-parse", "HEAD")))
+
+    def test_clean_refuses_stopped_rebases(self):
+        for backend, checkout in (("merge", "clone"), ("apply", "work")):
+            with self.subTest(backend=backend):
+                os.chdir(self.top / checkout)
+                self.stop_rebase(backend)
+                with self.assertRaisesRegex(worktree.Refusal, rf"Git operation in progress \(rebase-{backend}\)"):
+                    worktree.clean()
+
     def test_conflict(self):
         self.commit(Path.cwd(), "base", "mine\n")
         self.refused("conflict")
