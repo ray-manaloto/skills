@@ -5,5 +5,5 @@ dependencies:
   apm:
     - git: https://github.com/jdx/mise
       path: packaging/claude-code/mise
-      ref: ca5460cd4f10e36e275e3a0d2cdb41be16b6ff14 # v2026.12.23
+      ref: 3a760f9ead256d08b5287d2325838cd6f3351dce # v2027.1.2
       targets: [claude]
