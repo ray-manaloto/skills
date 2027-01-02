@@ -6,7 +6,7 @@ import { register } from './register'
 // directly to the registered hooks so the test controls when SessionStart runs.
 type Hook = (api: object, event: object, next: () => Promise<object>) => Promise<{ text?: string, skip?: string }>
 
-async function swap(duringWrite = false) {
+async function swap(during?: 'write' | 'load') {
   const hooks = new Map<string, Hook>()
   const on = (name: string, ...args: unknown[]) => {
     hooks.set(name, args.at(-1) as Hook)
@@ -18,10 +18,14 @@ async function swap(duringWrite = false) {
   let tokens = 55_000
   const timers: (() => Promise<void>)[] = []
   const store = new Map<string, unknown>()
-  const fire = (name: string, event: object, result = {}) => hooks.get(name)!(api, event, async () => result)
+  const fire = (name: string, event: object) => hooks.get(name)!(api, event, async () => ({}))
   const command = (args: string) => fire('command.run', { command: 'plan-clear', args })
+  const stop = () => fire('classic.Stop', { session_id: id, background_tasks: [], session_crons: [] })
   const load = async (target: string, event: object) => {
-    const result = await fire('session.load', event, { id: target })
+    const result = await hooks.get('session.load')!(api, event, async () => {
+      if (during === 'load') await command('cancel')
+      return { id: target }
+    })
     if (!result.skip) id = target
   }
   const sessionStart = () => fire('classic.SessionStart', { source: 'clear', session_id: id })
@@ -35,6 +39,7 @@ async function swap(duringWrite = false) {
     tokens = size
     await fire('prompt.submit', { origin: { kind: 'composer' } })
     await fire('turn.start', {})
+    await stop()
     await fire('turn.complete', { reason: 'answer' })
   }
   const api = {
@@ -49,7 +54,7 @@ async function swap(duringWrite = false) {
       get: (key: string) => store.get(key),
       set: async (key: string, value: unknown) => {
         store.set(key, value)
-        if (duringWrite && key === 'baseline:new' && value === 'waiting') await answer()
+        if (during === 'write' && key === 'baseline:new' && value === 'waiting') await answer()
       },
     },
     ui: { status() {}, toast() {}, notify: async () => {} },
@@ -61,7 +66,7 @@ async function swap(duringWrite = false) {
     command: { run: () => load('new', { messages: [] }) },
   }
 
-  await fire('classic.Stop', { session_id: id, background_tasks: [], session_crons: [] })
+  await stop()
   await command('')
   await timers.shift()!()
   expect(id).toBe('new')
@@ -72,7 +77,7 @@ for (const [phase, timing] of [
   ['clearing', 'before'], ['clearing', 'during'], ['starting', 'before'], ['starting', 'during'],
 ]) {
   test('keep an answer in ' + phase + ' ' + timing + ' the baseline write', async () => {
-    const { sessionStart, command, answer, timers, store } = await swap(timing === 'during')
+    const { sessionStart, command, answer, timers, store } = await swap(timing === 'during' ? 'write' : undefined)
     if (phase === 'starting') await sessionStart()
     expect((await command('status')).text).toBe('plan-clear: ' + phase)
     if (timing === 'before') await answer()
@@ -115,4 +120,39 @@ test('cancel after two answers preserves the first measurement', async () => {
   await answer(100_000)
   await command('cancel')
   expect(store.get('baseline:new')).toBe(40_000)
+})
+
+test('cancel while resumed preserves the other baseline and enforces growth in the cleared session', async () => {
+  const { failStart, load, answer, command, timers, store } = await swap()
+  await failStart()
+  store.set('baseline:other', 21_000)
+  await load('other', { id: 'other' })
+  await answer(70_000)
+  await command('cancel')
+  await load('new', { id: 'new' })
+  await answer(40_000)
+  await command('')
+  await timers.shift()!()
+  expect((await command('status')).text).toBe('plan-clear: need 20000 more context tokens')
+  expect(store.get('baseline:other')).toBe(21_000)
+  expect(store.get('baseline:new')).toBe(40_000)
+  expect(store.get('baseline:old')).toBe(55_000)
+})
+
+test('cancel after resuming the original session ends the cycle', async () => {
+  const { failStart, load, command, store } = await swap()
+  await failStart()
+  await load('old', { id: 'old' })
+  await command('cancel')
+  await load('new', { id: 'new' })
+  expect((await command('cancel')).text).toBe('No pending clear.')
+  expect(store.get('baseline:new')).toBe('waiting')
+  expect(store.get('baseline:old')).toBe(55_000)
+})
+
+test('cancel during the guarded load waits for the destination ID', async () => {
+  const { command, store } = await swap('load')
+  expect((await command('status')).text).toContain('cancelled')
+  expect(store.get('baseline:new')).toBe('waiting')
+  expect(store.get('baseline:old')).toBe(55_000)
 })

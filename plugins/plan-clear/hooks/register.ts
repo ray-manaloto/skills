@@ -21,6 +21,7 @@ type Cycle = {
   before?: Inventory
   tokens?: number
   swapped?: string
+  cancelOnLoad?: boolean
   fresh?: string
   answered?: { id: string, tokens: number }
   proof?: { state: Receipt['state'], asked: number, marker: string }
@@ -182,6 +183,20 @@ async function rememberSwap($: EngineInterface, c: Cycle, id: string) {
   await $.store.set(key(c.old), c.tokens!)
 }
 
+async function cancelSwap($: EngineInterface, c: Cycle) {
+  // The user may have resumed another conversation since the guarded load.
+  // If that load is still running, finish cancellation when it returns its ID.
+  if (!c.swapped) {
+    c.cancelOnLoad = true
+    return
+  }
+  c.fresh = c.swapped
+  let why = 'cancelled'
+  try { await rememberSwap($, c, c.swapped) }
+  catch { why += ', could not save growth limits' }
+  abandon($, c, why)
+}
+
 async function seed($: EngineInterface, c: Cycle) {
   try {
     const id = await $.session.id()
@@ -256,16 +271,7 @@ export const register: Register = (on, options) => {
         c.changed = 'cancelled'
         // After the swap, SessionStart can fail before seed is scheduled.
         // While still queued, keep the guard in place to veto the swap.
-        if (c.phase === 'clearing') {
-          const id = await $.session.id()
-          if (id !== c.old && cycle === c && c.phase === 'clearing') {
-            c.fresh = id
-            let why = 'cancelled'
-            try { await rememberSwap($, c, id) }
-            catch { why += ', could not save growth limits' }
-            abandon($, c, why)
-          }
-        }
+        if (c.phase === 'clearing') await cancelSwap($, c)
       }
       return { text: 'Cancelling pending clear.' }
     }
@@ -331,7 +337,10 @@ export const register: Register = (on, options) => {
     const expected = c?.fresh ?? c?.old
     const external = c && c.phase !== 'clearing' && c.phase !== 'recovering'
     const loaded = await next(e)
-    if (guarded && loaded.id && loaded.id !== c.old) c.swapped = loaded.id
+    if (guarded && loaded.id && loaded.id !== c.old) {
+      c.swapped = loaded.id
+      if (c.cancelOnLoad && cycle === c && c.phase === 'clearing') await cancelSwap($, c)
+    }
     if (c && external && loaded.id && loaded.id !== expected) abandon($, c, 'session changed')
     return loaded
   }).catch(($, e, next) => next.called ? next(e) : { skip: 'plan-clear: swap guard failed' })
