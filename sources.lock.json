@@ -8,7 +8,7 @@
     "shipkit": {
       "repo": "ray-manaloto/shipkit",
       "branch": "main",
-      "commit": "36400b580ee6e8f809619c61bd0bea81686e9ebf"
+      "commit": "44de2c36e2fe1f66c6c506311c8cca424a978f03"
     }
   },
   "files": {
@@ -21,6 +21,6 @@
     "skills/codeql/references/troubleshooting.md": "100644 018e8b0e57668ee9dcb159f0793324ee91128d0318f671624d84df5bac4d20d8",
     "skills/codeql/references/workflow-configuration.md": "100644 76ed214c3b7eb827fea7d0c283b04f627ac0e4c23ee090e04ef5681001d3f96f",
     "skills/shipkit/LICENSE": "100644 db1df5e20520b68ba730327613ae49364dffdc86706b208c6f34dad1385fcb27",
-    "skills/shipkit/SKILL.md": "100644 8d8a59d3047e5c7f8f34a45cb8295e4856ec0168d2e382e217f8e59f3952be8c"
+    "skills/shipkit/SKILL.md": "100644 640f35fd7ed70eb25ecd0cb06e5ef8758995f7e9184bcc96a22644bc8d3d5fc0"
   }
 }
